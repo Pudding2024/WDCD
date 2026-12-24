@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { motion, AnimatePresence, MotionConfig, useMotionValue, useTransform, animate } from 'framer-motion';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts';
 import { Download, Upload, Copy, MoreVertical, Play, Check, X, ChevronLeft, ChevronRight, List, Trash2, History as HistoryIcon, Home as HomeIcon, Layers, BookOpen } from 'lucide-react';
 
@@ -61,28 +61,129 @@ const shuffleArray = <T,>(input: T[]): T[] => {
   return arr;
 };
 
-const SWIPE_EDGE_PX = 24;
-const SWIPE_THRESHOLD_PX = 80;
-const SWIPE_MAX_PX = 140;
+const SWIPE_EDGE_PX = 28;
+const AXIS_LOCK_PX = 8;
+const SWIPE_DISTANCE_RATIO = 0.35;
+const SWIPE_VELOCITY_PX_PER_MS = 0.45;
+const VIEW_EASE = [0.32, 0.72, 0, 1] as const;
+
+interface NavState {
+  currentView: View;
+  history: View[];
+  direction: 1 | -1;
+  instant: boolean;
+  seq: number;
+}
+
+interface TransitionMeta {
+  direction: 1 | -1;
+  instant: boolean;
+}
 
 const viewTransitionVariants = {
-  enter: (direction: number) => ({ x: direction > 0 ? 40 : -40, opacity: 0 }),
-  center: { x: 0, opacity: 1 },
-  exit: (direction: number) => ({ x: direction > 0 ? -40 : 40, opacity: 0 })
+  enter: ({ direction, instant }: TransitionMeta) =>
+    instant
+      ? { x: '0%', zIndex: 20 }
+      : direction > 0
+        ? { x: '100%', zIndex: 20 }
+        : { x: '-28%', zIndex: 10 },
+  center: ({ direction, instant }: TransitionMeta) => ({
+    x: '0%',
+    zIndex: instant || direction > 0 ? 20 : 10,
+    transition: instant
+      ? { duration: 0 }
+      : { duration: direction > 0 ? 0.32 : 0.28, ease: VIEW_EASE },
+    transitionEnd: { zIndex: 20 }
+  }),
+  exit: ({ direction, instant }: TransitionMeta) =>
+    instant
+      ? { x: '100%', zIndex: 20, transition: { duration: 0 } }
+      : direction > 0
+        ? { x: '-28%', zIndex: 10, transition: { duration: 0.32, ease: VIEW_EASE } }
+        : { x: '100%', zIndex: 20, transition: { duration: 0.28, ease: VIEW_EASE } }
+};
+
+const scrimVariants = {
+  enter: ({ direction, instant }: TransitionMeta) =>
+    instant ? { opacity: 0 } : direction > 0 ? { opacity: 0 } : { opacity: 0.14 },
+  center: ({ direction, instant }: TransitionMeta) => ({
+    opacity: 0,
+    transition: instant
+      ? { duration: 0 }
+      : { duration: direction > 0 ? 0.32 : 0.28, ease: VIEW_EASE }
+  }),
+  exit: ({ direction, instant }: TransitionMeta) =>
+    instant
+      ? { opacity: 0, transition: { duration: 0 } }
+      : direction > 0
+        ? { opacity: 0.14, transition: { duration: 0.32, ease: VIEW_EASE } }
+        : { opacity: 0, transition: { duration: 0.28, ease: VIEW_EASE } }
 };
 
 // --- App Component ---
 export default function App() {
-  const [currentView, setCurrentView] = useState<View>('landing');
+  const [nav, setNav] = useState<NavState>({
+    currentView: 'landing',
+    history: [],
+    direction: 1,
+    instant: false,
+    seq: 0
+  });
+  const currentView = nav.currentView;
+  const canGoBack = nav.history.length > 0;
+  const previousView = canGoBack ? nav.history[nav.history.length - 1] : null;
+
   const [activeDeck, setActiveDeck] = useState<Deck | null>(null);
   const [activeTestRecord, setActiveTestRecord] = useState<TestRecord | null>(null);
   const [quizState, setQuizState] = useState<{ currentIndex: number; answers: { [index: number]: boolean } }>({ currentIndex: 0, answers: {} });
   const [historyKey, setHistoryKey] = useState(0);
-  const [viewHistory, setViewHistory] = useState<View[]>([]);
-  const [navDirection, setNavDirection] = useState<1 | -1>(1);
-  const [swipeOffset, setSwipeOffset] = useState(0);
-  const [isSwiping, setIsSwiping] = useState(false);
+  const [isSwipeActive, setIsSwipeActive] = useState(false);
   const [pendingQuiz, setPendingQuiz] = useState<IncompleteQuiz | null>(null);
+
+  const navRef = useRef(nav);
+  navRef.current = nav;
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const viewportWidthRef = useRef(448);
+  const isAnimatingSwipeRef = useRef(false);
+  const pendingBackInstantRef = useRef(false);
+  const pendingHomeRef = useRef(false);
+  const swipeGestureRef = useRef<{
+    active: boolean;
+    locked: 'h' | 'v' | null;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastTime: number;
+    velocityX: number;
+    width: number;
+  }>({
+    active: false,
+    locked: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastTime: 0,
+    velocityX: 0,
+    width: 448
+  });
+
+  const dragX = useMotionValue(0);
+  const underlayX = useTransform(dragX, (value) => {
+    const width = viewportWidthRef.current || 1;
+    const progress = Math.max(0, Math.min(1, value / width));
+    return `${-28 * (1 - progress)}%`;
+  });
+  const underlayScrimOpacity = useTransform(dragX, (value) => {
+    const width = viewportWidthRef.current || 1;
+    const progress = Math.max(0, Math.min(1, value / width));
+    return 0.14 * (1 - progress);
+  });
+  const edgeShadowOpacity = useTransform(dragX, (value) => {
+    const width = viewportWidthRef.current || 1;
+    const progress = Math.max(0, Math.min(1, value / width));
+    return 1 - progress * 0.7;
+  });
 
   useEffect(() => {
     const saved = localStorage.getItem(DB_KEY_INCOMPLETE);
@@ -99,8 +200,68 @@ export default function App() {
     }
   }, [activeDeck, quizState, currentView]);
 
-  const swipeStartRef = React.useRef({ x: 0, y: 0, active: false });
-  const swipeOffsetRef = React.useRef(0);
+  // Keep browser history synchronized with in-app navigation stack
+  useEffect(() => {
+    if (!window.history.state || typeof window.history.state.__wdcdDepth !== 'number') {
+      window.history.replaceState({ __wdcdView: 'landing', __wdcdDepth: 0 }, '');
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const prev = navRef.current;
+
+      if (pendingHomeRef.current) {
+        pendingHomeRef.current = false;
+        setNav({
+          currentView: 'landing',
+          history: [],
+          direction: -1,
+          instant: false,
+          seq: prev.seq + 1
+        });
+        return;
+      }
+
+      const instant = pendingBackInstantRef.current;
+      pendingBackInstantRef.current = false;
+
+      if (prev.history.length === 0) {
+        if (prev.currentView !== 'landing') {
+          setNav({
+            currentView: 'landing',
+            history: [],
+            direction: -1,
+            instant,
+            seq: prev.seq + 1
+          });
+        }
+        return;
+      }
+
+      const targetDepth = typeof event.state?.__wdcdDepth === 'number'
+        ? Math.max(0, Math.min(event.state.__wdcdDepth, prev.history.length - 1))
+        : prev.history.length - 1;
+      const targetView = prev.history[targetDepth] ?? prev.history[prev.history.length - 1];
+
+      setNav({
+        currentView: targetView,
+        history: prev.history.slice(0, targetDepth),
+        direction: -1,
+        instant,
+        seq: prev.seq + 1
+      });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Reset drag transform in the exact commit frame after a swipe-back swap
+  useLayoutEffect(() => {
+    if (nav.instant) {
+      dragX.set(0);
+      setIsSwipeActive(false);
+    }
+  }, [nav.seq, nav.instant, dragX]);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [promptConfig, setPromptConfig] = useState<{isOpen: boolean, title: string, onSubmit: (val: string) => void, submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean} | null>(null);
@@ -114,26 +275,68 @@ export default function App() {
     setPromptConfig({ isOpen: true, title, onSubmit, ...options });
   };
 
-  const navigateTo = (view: View, options?: { replace?: boolean; direction?: 1 | -1 }) => {
-    setCurrentView((prev) => {
-      if (prev === view) return prev;
-      if (!options?.replace) setViewHistory((history) => [...history, prev]);
-      setNavDirection(options?.direction ?? 1);
-      return view;
-    });
-  };
+  const navigateTo = useCallback((view: View, options?: { replace?: boolean; direction?: 1 | -1 }) => {
+    if (isAnimatingSwipeRef.current) return;
+    const prev = navRef.current;
+    if (prev.currentView === view) return;
 
-  const goBack = () => {
-    setViewHistory((history) => {
-      if (history.length === 0) return history;
-      const previous = history[history.length - 1];
-      setNavDirection(-1);
-      setCurrentView(previous);
-      return history.slice(0, -1);
-    });
-  };
+    const nextHistory = options?.replace ? prev.history : [...prev.history, prev.currentView];
+    const nextState = { __wdcdView: view, __wdcdDepth: nextHistory.length };
+    if (options?.replace) {
+      window.history.replaceState(nextState, '');
+    } else {
+      window.history.pushState(nextState, '');
+    }
 
-  const canGoBack = viewHistory.length > 0;
+    setNav({
+      currentView: view,
+      history: nextHistory,
+      direction: options?.direction ?? 1,
+      instant: false,
+      seq: prev.seq + 1
+    });
+  }, []);
+
+  const goBack = useCallback(() => {
+    if (isAnimatingSwipeRef.current) return;
+    const prev = navRef.current;
+    if (prev.history.length === 0) return;
+
+    pendingBackInstantRef.current = false;
+    window.history.back();
+  }, []);
+
+  const commitSwipeBack = useCallback(() => {
+    const prev = navRef.current;
+    if (prev.history.length === 0) {
+      dragX.set(0);
+      setIsSwipeActive(false);
+      return;
+    }
+
+    pendingBackInstantRef.current = true;
+    window.history.back();
+  }, [dragX]);
+
+  const goHome = useCallback(() => {
+    if (isAnimatingSwipeRef.current) return;
+    const prev = navRef.current;
+    if (prev.currentView === 'landing' && prev.history.length === 0) return;
+
+    if (prev.history.length > 0) {
+      pendingHomeRef.current = true;
+      window.history.go(-prev.history.length);
+    } else {
+      window.history.replaceState({ __wdcdView: 'landing', __wdcdDepth: 0 }, '');
+      setNav({
+        currentView: 'landing',
+        history: [],
+        direction: -1,
+        instant: false,
+        seq: prev.seq + 1
+      });
+    }
+  }, []);
 
   // Import View
   const processImportData = (jsonString: string) => {
@@ -255,117 +458,298 @@ export default function App() {
     }, { submitText: '確認刪除匯入的排組', inputType: 'text', isDanger: true });
   };
 
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (!canGoBack) return;
-    const touch = e.touches[0];
-    if (touch.clientX > SWIPE_EDGE_PX) return;
-    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, active: true };
-    swipeOffsetRef.current = 0;
-    setSwipeOffset(0);
+  // Native edge swipe-back gesture (non-passive touchmove + axis lock + velocity threshold)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (navRef.current.history.length === 0 || isAnimatingSwipeRef.current) return;
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const rect = el.getBoundingClientRect();
+      const localX = touch.clientX - rect.left;
+      if (localX < 0 || localX > SWIPE_EDGE_PX) return;
+
+      viewportWidthRef.current = rect.width || 1;
+      swipeGestureRef.current = {
+        active: true,
+        locked: null,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastTime: performance.now(),
+        velocityX: 0,
+        width: rect.width || 1
+      };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      const gesture = swipeGestureRef.current;
+      if (!gesture.active || e.touches.length !== 1) return;
+
+      const touch = e.touches[0];
+      const deltaX = touch.clientX - gesture.startX;
+      const deltaY = touch.clientY - gesture.startY;
+
+      if (gesture.locked === null) {
+        if (Math.hypot(deltaX, deltaY) < AXIS_LOCK_PX) return;
+        if (Math.abs(deltaX) > Math.abs(deltaY) && deltaX > 0) {
+          gesture.locked = 'h';
+          setIsSwipeActive(true);
+        } else {
+          gesture.locked = 'v';
+          gesture.active = false;
+          return;
+        }
+      }
+
+      e.preventDefault();
+      const now = performance.now();
+      const dt = now - gesture.lastTime;
+      if (dt > 0) {
+        const instantVelocity = (touch.clientX - gesture.lastX) / dt;
+        gesture.velocityX = instantVelocity * 0.6 + gesture.velocityX * 0.4;
+        gesture.lastX = touch.clientX;
+        gesture.lastTime = now;
+      }
+
+      const clampedX = Math.max(0, Math.min(deltaX, gesture.width));
+      dragX.set(clampedX);
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      const gesture = swipeGestureRef.current;
+      if (!gesture.active) return;
+      gesture.active = false;
+
+      if (gesture.locked !== 'h') return;
+
+      const offset = dragX.get();
+      const shouldCommit =
+        e.type !== 'touchcancel' &&
+        (offset > gesture.width * SWIPE_DISTANCE_RATIO ||
+          (gesture.velocityX > SWIPE_VELOCITY_PX_PER_MS && offset > 24));
+
+      isAnimatingSwipeRef.current = true;
+      if (shouldCommit) {
+        const remaining = Math.max(0, 1 - offset / gesture.width);
+        const duration = Math.max(0.14, Math.min(0.28, remaining * 0.28));
+        animate(dragX, gesture.width, {
+          duration,
+          ease: VIEW_EASE,
+          onComplete: () => {
+            isAnimatingSwipeRef.current = false;
+            commitSwipeBack();
+          }
+        });
+      } else {
+        animate(dragX, 0, {
+          duration: 0.22,
+          ease: VIEW_EASE,
+          onComplete: () => {
+            isAnimatingSwipeRef.current = false;
+            setIsSwipeActive(false);
+          }
+        });
+      }
+    };
+
+    el.addEventListener('touchstart', handleTouchStart, { passive: true });
+    el.addEventListener('touchmove', handleTouchMove, { passive: false });
+    el.addEventListener('touchend', handleTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', handleTouchEnd, { passive: true });
+
+    return () => {
+      el.removeEventListener('touchstart', handleTouchStart);
+      el.removeEventListener('touchmove', handleTouchMove);
+      el.removeEventListener('touchend', handleTouchEnd);
+      el.removeEventListener('touchcancel', handleTouchEnd);
+    };
+  }, [dragX, commitSwipeBack]);
+
+  const renderView = (view: View, options?: { isPreview?: boolean }) => {
+    const isPreview = options?.isPreview ?? false;
+    if (view === 'landing') {
+      return <LandingView onSelectWordCards={() => navigateTo('import')} />;
+    }
+    if (view === 'import') {
+      return (
+        <ImportView
+          onImport={handleImport}
+          onCopyExample={copyExample}
+          onProcessData={processImportData}
+          onHandleFile={handleImportFile}
+          onShowAlert={showAlert}
+        />
+      );
+    }
+    if (view === 'quiz' && activeDeck) {
+      return (
+        <QuizView
+          deck={activeDeck}
+          state={quizState}
+          setState={setQuizState}
+          onFinish={finishQuiz}
+          onShowAlert={showAlert}
+          onUpdateDeck={setActiveDeck}
+        />
+      );
+    }
+    if (view === 'result' && activeTestRecord) {
+      return (
+        <ResultView
+          record={activeTestRecord}
+          isPreview={isPreview}
+          onRetest={(cards, title, isRoot) => {
+            if (isRoot) {
+              startQuiz({ title, cards });
+            } else {
+              startQuiz({
+                title,
+                cards,
+                rootTitle: activeTestRecord.rootTitle || activeTestRecord.sourceDeckTitle,
+                rootCards: activeTestRecord.rootCards || activeTestRecord.originalCards
+              });
+            }
+          }}
+          onShowAlert={showAlert}
+        />
+      );
+    }
+    if (view === 'history') {
+      return (
+        <HistoryView
+          key={isPreview ? `preview-${historyKey}` : historyKey}
+          onStartQuiz={startQuiz}
+          onGlobalBackup={handleGlobalBackup}
+          onGlobalRestore={handleGlobalRestore}
+          onClearHistory={handleClearHistory}
+          onClearDecks={handleClearDecks}
+          onShowAlert={showAlert}
+          onShowPrompt={showPrompt}
+          onViewRecord={(record: any) => {
+            setActiveTestRecord(record);
+            navigateTo('result');
+          }}
+        />
+      );
+    }
+    return null;
   };
 
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (!swipeStartRef.current.active) return;
-    const touch = e.touches[0];
-    const deltaX = touch.clientX - swipeStartRef.current.x;
-    const deltaY = touch.clientY - swipeStartRef.current.y;
-    if (deltaX < 0) return;
-    if (Math.abs(deltaX) < Math.abs(deltaY)) return;
-    e.preventDefault();
-    const nextOffset = Math.min(deltaX, SWIPE_MAX_PX);
-    if (!isSwiping) setIsSwiping(true);
-    swipeOffsetRef.current = nextOffset;
-    setSwipeOffset(nextOffset);
-  };
-
-  const handleTouchEnd = () => {
-    if (!swipeStartRef.current.active) return;
-    const offset = swipeOffsetRef.current;
-    swipeStartRef.current.active = false;
-    swipeOffsetRef.current = 0;
-    setIsSwiping(false);
-    setSwipeOffset(0);
-    if (offset > SWIPE_THRESHOLD_PX) goBack();
+  const transitionMeta: TransitionMeta = {
+    direction: nav.direction,
+    instant: nav.instant
   };
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="max-w-md mx-auto h-full flex flex-col bg-white shadow-xl relative overflow-hidden">
       {/* Navbar */}
-      <div className="flex items-center justify-between p-4 border-b bg-white z-10 shadow-sm sticky top-0">
+      <div className="flex items-center justify-between p-4 border-b bg-white z-30 shadow-sm sticky top-0">
         <h1 className="font-bold text-xl text-blue-600 truncate">閃卡測驗平台</h1>
         <div className="flex gap-2 text-gray-600">
-          <button onClick={() => navigateTo('landing')} className="p-2 hover:bg-gray-100 rounded-full"><HomeIcon size={20}/></button>
+          <button onClick={goHome} aria-label="返回首頁" className="p-2 hover:bg-gray-100 rounded-full transition-colors"><HomeIcon size={20}/></button>
         </div>
       </div>
 
-      <div className="flex items-center justify-between px-4 py-2 bg-gray-50">
+      <div className="flex items-center justify-between px-4 py-2 bg-gray-50 border-b border-gray-100/80 z-30 min-h-[44px]">
         <button
           onClick={goBack}
           disabled={!canGoBack}
-          className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100 disabled:opacity-40 disabled:pointer-events-none"
+          className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100 transition-opacity duration-200 disabled:opacity-40 disabled:pointer-events-none"
         >
           <ChevronLeft size={18} /> 返回
         </button>
-        {currentView !== 'history' && (
-          <button
-            onClick={() => navigateTo('history')}
-            className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100"
-          >
-            <HistoryIcon size={18} /> 歷史紀錄
-          </button>
-        )}
+        <AnimatePresence initial={false}>
+          {currentView !== 'history' && (
+            <motion.button
+              key="history-btn"
+              initial={{ opacity: 0, x: 6 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: 6 }}
+              transition={{ duration: 0.18, ease: VIEW_EASE }}
+              onClick={() => navigateTo('history')}
+              className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100"
+            >
+              <HistoryIcon size={18} /> 歷史紀錄
+            </motion.button>
+          )}
+        </AnimatePresence>
       </div>
 
       <div
-        className="flex-1 overflow-y-auto p-4 relative bg-gray-50"
+        ref={viewportRef}
+        className="flex-1 relative overflow-hidden bg-gray-50"
         style={{ touchAction: 'pan-y' }}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
       >
-        <div
-          className="h-full"
+        {/* Live previous-view underlay shown only during edge swipe-back */}
+        {isSwipeActive && previousView && (
+          <motion.div
+            key={`underlay-${previousView}`}
+            aria-hidden="true"
+            className="absolute inset-0 bg-gray-50 pointer-events-none select-none z-10 overflow-hidden"
+            style={{ x: underlayX, willChange: 'transform' }}
+          >
+            <div className="h-full overflow-y-auto overflow-x-hidden p-4">
+              {renderView(previousView, { isPreview: true })}
+            </div>
+            <motion.div
+              className="absolute inset-0 bg-slate-900 pointer-events-none"
+              style={{ opacity: underlayScrimOpacity }}
+            />
+          </motion.div>
+        )}
+
+        {/* Active page stack wrapper translated smoothly by swipe gesture */}
+        <motion.div
+          className="absolute inset-0 z-20"
           style={{
-            transform: `translateX(${swipeOffset}px)`,
-            transition: isSwiping ? 'none' : 'transform 200ms ease'
+            x: dragX,
+            willChange: isSwipeActive ? 'transform' : 'auto'
           }}
         >
-          <AnimatePresence mode="wait" custom={navDirection}>
+          {isSwipeActive && (
+            <motion.div
+              aria-hidden="true"
+              className="absolute inset-y-0 left-0 w-6 -translate-x-full pointer-events-none"
+              style={{
+                opacity: edgeShadowOpacity,
+                background: 'linear-gradient(to left, rgba(15, 23, 42, 0.14), rgba(15, 23, 42, 0.04) 45%, transparent)'
+              }}
+            />
+          )}
+          <AnimatePresence initial={false} custom={transitionMeta}>
             <motion.div
               key={currentView}
-              custom={navDirection}
+              custom={transitionMeta}
               variants={viewTransitionVariants}
               initial="enter"
               animate="center"
               exit="exit"
-              transition={{ type: 'spring', stiffness: 260, damping: 30 }}
-              className="h-full"
+              style={{ willChange: 'transform' }}
+              className={`absolute inset-0 bg-gray-50 overflow-hidden ${
+                !isSwipeActive && !nav.instant ? 'view-edge-shadow' : ''
+              }`}
             >
-              {currentView === 'landing' && <LandingView onSelectWordCards={() => navigateTo('import')} />}
-              {currentView === 'import' && <ImportView onImport={handleImport} onCopyExample={copyExample} onProcessData={processImportData} onHandleFile={handleImportFile} onShowAlert={showAlert} />}
-              {currentView === 'quiz' && activeDeck && (
-                <QuizView
-                  deck={activeDeck}
-                  state={quizState}
-                  setState={setQuizState}
-                  onFinish={finishQuiz}
-                  onShowAlert={showAlert}
-                  onUpdateDeck={setActiveDeck}
-                />
-              )}
-              {currentView === 'result' && activeTestRecord && <ResultView record={activeTestRecord} onRetest={(cards, title, isRoot) => {
-                if (isRoot) {
-                  startQuiz({ title, cards });
-                } else {
-                  startQuiz({ title, cards, rootTitle: activeTestRecord.rootTitle || activeTestRecord.sourceDeckTitle, rootCards: activeTestRecord.rootCards || activeTestRecord.originalCards });
-                }
-              }} onShowAlert={showAlert} />}
-              {currentView === 'history' && <HistoryView key={historyKey} onStartQuiz={startQuiz} onGlobalBackup={handleGlobalBackup} onGlobalRestore={handleGlobalRestore} onClearHistory={handleClearHistory} onClearDecks={handleClearDecks} onShowAlert={showAlert} onShowPrompt={showPrompt} onViewRecord={(record: any) => { setActiveTestRecord(record); navigateTo('result'); }} />}
+              <div className="h-full overflow-y-auto overflow-x-hidden p-4">
+                {renderView(currentView)}
+              </div>
+              <motion.div
+                aria-hidden="true"
+                className="absolute inset-0 bg-slate-900 pointer-events-none"
+                variants={scrimVariants}
+                initial="enter"
+                animate="center"
+                exit="exit"
+                custom={transitionMeta}
+              />
             </motion.div>
           </AnimatePresence>
-        </div>
+        </motion.div>
       </div>
+
 
       {/* Pending Quiz Prompt */}
       <AnimatePresence>
@@ -474,6 +858,7 @@ export default function App() {
         </div>
       )}
     </div>
+    </MotionConfig>
   );
 }
 
@@ -605,7 +990,7 @@ function QuizView({
   onUpdateDeck: (deck: Deck) => void;
 }) {
   const [isFlipped, setIsFlipped] = useState(false);
-  const [exitX, setExitX] = useState(0);
+  const [cardMotion, setCardMotion] = useState<{ enterX: number; exitX: number }>({ enterX: 0, exitX: 0 });
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const menuRef = React.useRef<HTMLDivElement | null>(null);
   const card = deck.cards[state.currentIndex];
@@ -623,7 +1008,7 @@ function QuizView({
   }, [isMenuOpen]);
 
   const handleAnswer = (know: boolean) => {
-    setExitX(know ? 300 : -300);
+    setCardMotion({ enterX: 0, exitX: know ? 300 : -300 });
     setIsFlipped(false);
     setIsMenuOpen(false);
     const newAnswers = { ...state.answers, [state.currentIndex]: know };
@@ -637,7 +1022,7 @@ function QuizView({
 
   const prevCard = () => {
     if (state.currentIndex > 0) {
-      setExitX(300);
+      setCardMotion({ enterX: -160, exitX: 280 });
       setIsFlipped(false);
       setIsMenuOpen(false);
       setState({ ...state, currentIndex: state.currentIndex - 1 });
@@ -645,7 +1030,7 @@ function QuizView({
   };
   const nextCard = () => {
     if (state.currentIndex < deck.cards.length - 1) {
-      setExitX(-300);
+      setCardMotion({ enterX: 160, exitX: -280 });
       setIsFlipped(false);
       setIsMenuOpen(false);
       setState({ ...state, currentIndex: state.currentIndex + 1 });
@@ -681,14 +1066,14 @@ function QuizView({
     onUpdateDeck({ ...deck, cards: newCards });
     setState({ currentIndex: answeredEntries.length, answers: newAnswers });
     setIsFlipped(false);
-    setExitX(0);
+    setCardMotion({ enterX: 0, exitX: 0 });
     setIsMenuOpen(false);
   };
 
   if (isFinished) return null;
 
   return (
-    <div className="flex flex-col h-full inset-0 absolute bg-gray-50 p-4">
+    <div className="flex flex-col h-full">
       <div className="flex justify-between items-center mb-4">
         <div className="text-sm font-medium text-gray-500">
           進度: {state.currentIndex + 1} / {deck.cards.length}
@@ -702,14 +1087,21 @@ function QuizView({
 
       <div className="flex-1 relative flex items-center justify-center w-full">
         {/* Swipeable Card Area */}
-        <AnimatePresence mode="popLayout" custom={exitX}>
+        <AnimatePresence mode="popLayout" custom={cardMotion}>
           <motion.div
             key={state.currentIndex}
-            custom={exitX}
+            custom={cardMotion}
             variants={{
-              initial: { scale: 0.9, opacity: 0, y: 20 },
-              animate: { scale: 1, opacity: 1, y: 0 },
-              exit: (x) => ({ x: x, opacity: 0, transition: { duration: 0.2 } })
+              initial: (motionCfg: { enterX: number; exitX: number }) =>
+                motionCfg.enterX !== 0
+                  ? { x: motionCfg.enterX, opacity: 0, scale: 0.96, rotate: motionCfg.enterX < 0 ? -2 : 2 }
+                  : { scale: 0.92, opacity: 0, y: 18 },
+              animate: { x: 0, scale: 1, opacity: 1, y: 0, rotate: 0 },
+              exit: (motionCfg: { enterX: number; exitX: number }) => ({
+                x: motionCfg.exitX,
+                opacity: 0,
+                transition: { duration: 0.2 }
+              })
             }}
             initial="initial"
             animate="animate"
@@ -797,7 +1189,7 @@ function QuizView({
   );
 }
 
-function ResultView({ record, onRetest, onShowAlert }: { record: TestRecord, onRetest: (cards: Card[], title: string, isRoot?: boolean) => void, onShowAlert: (msg: string) => void }) {
+function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { record: TestRecord, onRetest: (cards: Card[], title: string, isRoot?: boolean) => void, onShowAlert: (msg: string) => void, isPreview?: boolean }) {
   const total = record.originalCards.length;
   const correct = Object.values(record.results).filter(v => v).length;
   const incorrect = total - correct;
@@ -831,6 +1223,7 @@ function ResultView({ record, onRetest, onShowAlert }: { record: TestRecord, onR
               innerRadius={50}
               outerRadius={80}
               dataKey="value"
+              isAnimationActive={!isPreview}
               stroke={hasSingleSlice ? 'none' : gapColor}
               strokeWidth={hasSingleSlice ? 0 : 4}
             >
