@@ -1546,6 +1546,7 @@ function QuizView({
                 className={`absolute w-full h-full bg-white rounded-2xl shadow-lg border-2 border-slate-100 p-6 flex items-center justify-center backface-hidden ${
                   validCardTags ? 'pb-14' : ''
                 }`}
+                style={{ transform: 'rotateY(0deg)' }}
               >
                 <h2 className="text-3xl font-bold text-center text-slate-800 break-words">{card.front}</h2>
                 <div
@@ -1579,7 +1580,11 @@ function QuizView({
                   )}
                 </div>
                 {validCardTags && (
-                  <div className="absolute bottom-4 left-4 right-4 z-10">
+                  <div
+                    className={`absolute bottom-4 left-4 right-4 z-10 backface-hidden transition-opacity duration-200 ${
+                      isFlipped ? 'opacity-0 pointer-events-none' : 'opacity-100'
+                    }`}
+                  >
                     <TagScrollStrip
                       tags={validCardTags}
                       size="md"
@@ -1600,7 +1605,11 @@ function QuizView({
               >
                 <h2 className="text-3xl font-bold text-center text-indigo-900 break-words">{card.back}</h2>
                 {validCardTags && (
-                  <div className="absolute bottom-4 left-4 right-4 z-10">
+                  <div
+                    className={`absolute bottom-4 left-4 right-4 z-10 backface-hidden transition-opacity duration-200 ${
+                      !isFlipped ? 'opacity-0 pointer-events-none' : 'opacity-100'
+                    }`}
+                  >
                     <TagScrollStrip
                       tags={validCardTags}
                       size="md"
