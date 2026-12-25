@@ -61,6 +61,84 @@ const shuffleArray = <T,>(input: T[]): T[] => {
   return arr;
 };
 
+const stripBomAndTrim = (input: string) => input.replace(/^\uFEFF/, '').trim();
+
+const sanitizeCard = (card: unknown): Card | null => {
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
+  const candidate = card as Record<string, unknown>;
+  if (typeof candidate.front !== 'string' || typeof candidate.back !== 'string') return null;
+  const clean: Card = { front: candidate.front, back: candidate.back };
+  if (typeof candidate.note === 'string') {
+    clean.note = candidate.note;
+  }
+  return clean;
+};
+
+const buildCleanDeckExport = (title: string, cards: Card[]): { title: string; cards: Card[] } => ({
+  title,
+  cards: cards.map((card) => {
+    const clean: Card = { front: card.front, back: card.back };
+    if (typeof card.note === 'string') {
+      clean.note = card.note;
+    }
+    return clean;
+  })
+});
+
+const normalizeImportedDeck = (raw: unknown): Deck | null => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.title !== 'string' || candidate.title.trim() === '' || !Array.isArray(candidate.cards)) {
+    return null;
+  }
+  const cleanCards: Card[] = [];
+  for (const item of candidate.cards) {
+    const cleanCard = sanitizeCard(item);
+    if (!cleanCard) return null;
+    cleanCards.push(cleanCard);
+  }
+  return {
+    title: candidate.title,
+    cards: cleanCards,
+    importedAt: getTimestamp()
+  };
+};
+
+const copyTextToClipboard = (text: string, successMsg: string, onShowAlert: (msg: string) => void) => {
+  if (!navigator.clipboard?.writeText) {
+    onShowAlert('此瀏覽器不支援自動複製，請手動複製內容。');
+    return;
+  }
+  navigator.clipboard.writeText(text)
+    .then(() => onShowAlert(successMsg))
+    .catch(() => onShowAlert('複製失敗，請確認瀏覽器剪貼簿權限。'));
+};
+
+const parseIncompleteQuiz = (raw: string | null): IncompleteQuiz | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !parsed.deck ||
+      !Array.isArray(parsed.deck.cards) ||
+      parsed.deck.cards.length === 0 ||
+      !parsed.state ||
+      typeof parsed.state.currentIndex !== 'number' ||
+      parsed.state.currentIndex < 0 ||
+      parsed.state.currentIndex >= parsed.deck.cards.length ||
+      !parsed.state.answers ||
+      typeof parsed.state.answers !== 'object'
+    ) {
+      return null;
+    }
+    return parsed as IncompleteQuiz;
+  } catch {
+    return null;
+  }
+};
+
 const SWIPE_EDGE_PX = 28;
 const AXIS_LOCK_PX = 8;
 const SWIPE_DISTANCE_RATIO = 0.35;
@@ -139,6 +217,7 @@ export default function App() {
   const [historyKey, setHistoryKey] = useState(0);
   const [isSwipeActive, setIsSwipeActive] = useState(false);
   const [pendingQuiz, setPendingQuiz] = useState<IncompleteQuiz | null>(null);
+  const [isPendingModalOpen, setIsPendingModalOpen] = useState(false);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -184,17 +263,24 @@ export default function App() {
   });
 
   useEffect(() => {
-    const saved = localStorage.getItem(DB_KEY_INCOMPLETE);
-    if (saved) {
-      try {
-        setPendingQuiz(JSON.parse(saved));
-      } catch (e) {}
+    const parsed = parseIncompleteQuiz(localStorage.getItem(DB_KEY_INCOMPLETE));
+    if (parsed) {
+      setPendingQuiz(parsed);
+    } else {
+      localStorage.removeItem(DB_KEY_INCOMPLETE);
     }
   }, []);
 
   useEffect(() => {
-    if (currentView === 'quiz' && activeDeck) {
-      localStorage.setItem(DB_KEY_INCOMPLETE, JSON.stringify({ deck: activeDeck, state: quizState }));
+    if (
+      currentView === 'quiz' &&
+      activeDeck &&
+      activeDeck.cards.length > 0 &&
+      quizState.currentIndex < activeDeck.cards.length
+    ) {
+      const incomplete: IncompleteQuiz = { deck: activeDeck, state: quizState };
+      localStorage.setItem(DB_KEY_INCOMPLETE, JSON.stringify(incomplete));
+      setPendingQuiz(incomplete);
     }
   }, [activeDeck, quizState, currentView]);
 
@@ -284,18 +370,19 @@ export default function App() {
   // Import View
   const processImportData = (jsonString: string) => {
     try {
-      const json = JSON.parse(jsonString);
-      if (json.title && Array.isArray(json.cards)) {
-        json.importedAt = getTimestamp();
+      const cleaned = stripBomAndTrim(jsonString);
+      const json: unknown = JSON.parse(cleaned);
+      const normalized = normalizeImportedDeck(json);
+      if (normalized) {
         const decks = getDecks();
-        decks.push(json);
+        decks.push(normalized);
         saveDecks(decks);
         showAlert('匯入成功！');
         navigateTo('history');
       } else {
-        showAlert('JSON 格式錯誤，必須包含 title 與 cards 陣列。');
+        showAlert('JSON 格式錯誤，必須包含 title 與 cards 陣列（每張卡須含 front 與 back）。');
       }
-    } catch (err) {
+    } catch {
       showAlert('解析 JSON 錯誤！請確認格式是否正確。');
     }
   };
@@ -324,15 +411,29 @@ export default function App() {
         { "front": "automobile", "back": "汽車 (n.)", "note": "The automobile industry has seen significant growth in the past decade.（汽車工業在過去十年中有了顯著的成長）" }
       ]
     };
-    navigator.clipboard.writeText(JSON.stringify(example, null, 2));
-    showAlert('範例已複製到剪貼簿！');
+    copyTextToClipboard(JSON.stringify(example, null, 2), '範例已複製到剪貼簿！', showAlert);
   };
 
   const startQuiz = (deck: Deck) => {
+    setIsPendingModalOpen(false);
     setActiveDeck(deck);
     setQuizState({ currentIndex: 0, answers: {} });
     navigateTo('quiz');
   };
+
+  const resumePendingQuiz = useCallback(() => {
+    if (!pendingQuiz) return;
+    setIsPendingModalOpen(false);
+    setActiveDeck(pendingQuiz.deck);
+    setQuizState(pendingQuiz.state);
+    navigateTo('quiz');
+  }, [pendingQuiz, navigateTo]);
+
+  const discardPendingQuiz = useCallback(() => {
+    localStorage.removeItem(DB_KEY_INCOMPLETE);
+    setPendingQuiz(null);
+    setIsPendingModalOpen(false);
+  }, []);
 
   const finishQuiz = (finalAnswers: { [index: number]: boolean }) => {
     if (!activeDeck) return;
@@ -356,15 +457,18 @@ export default function App() {
 
   const handleGlobalBackup = () => {
     const data = { decks: getDecks(), history: getHistory() };
-    navigator.clipboard.writeText(JSON.stringify(data, null, 2));
-    showAlert('全部資料已複製到剪貼簿！可以儲存成檔案備份。');
+    copyTextToClipboard(
+      JSON.stringify(data, null, 2),
+      '全部資料已複製到剪貼簿！可以儲存成檔案備份。',
+      showAlert
+    );
   };
 
   const handleGlobalRestore = () => {
     showPrompt('請貼上備份的 JSON 資料：', (input) => {
       try {
-        const data = JSON.parse(input);
-        if (data.decks && data.history) {
+        const data = JSON.parse(stripBomAndTrim(input));
+        if (data && typeof data === 'object' && Array.isArray(data.decks) && Array.isArray(data.history)) {
           saveDecks(data.decks);
           saveHistory(data.history);
           showAlert('還原成功！');
@@ -514,7 +618,13 @@ export default function App() {
   const renderView = (view: View, options?: { isPreview?: boolean }) => {
     const isPreview = options?.isPreview ?? false;
     if (view === 'landing') {
-      return <LandingView onSelectWordCards={() => navigateTo('import')} />;
+      return (
+        <LandingView
+          onSelectWordCards={() => navigateTo('import')}
+          pendingQuiz={pendingQuiz}
+          onOpenPendingModal={() => setIsPendingModalOpen(true)}
+        />
+      );
     }
     if (view === 'import') {
       return (
@@ -564,6 +674,9 @@ export default function App() {
       return (
         <HistoryView
           key={isPreview ? `preview-${historyKey}` : historyKey}
+          pendingQuiz={pendingQuiz}
+          onResumePending={resumePendingQuiz}
+          onDiscardPending={discardPendingQuiz}
           onStartQuiz={startQuiz}
           onGlobalBackup={handleGlobalBackup}
           onGlobalRestore={handleGlobalRestore}
@@ -694,41 +807,58 @@ export default function App() {
       </div>
 
 
-      {/* Pending Quiz Prompt */}
+      {/* Pending Quiz 3-Option Modal */}
       <AnimatePresence>
-        {pendingQuiz && currentView === 'landing' && (
-          <motion.div 
-            initial={{ opacity: 0, y: -20, x: '-50%' }} 
-            animate={{ opacity: 1, y: 0, x: '-50%' }} 
-            exit={{ opacity: 0, y: -20, x: '-50%' }}
-            className="absolute top-20 left-1/2 z-40 bg-white border border-gray-100 shadow-xl rounded-xl p-4 flex items-center justify-between min-w-[320px] w-[90%] max-w-sm"
+        {isPendingModalOpen && pendingQuiz && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={() => setIsPendingModalOpen(false)}
+            className="absolute inset-0 z-50 bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
           >
-            <div className="flex flex-col flex-1 mr-4 overflow-hidden">
-              <div className="font-bold text-gray-800 text-base mb-1">您有尚未做完的測驗</div>
-              <div className="text-sm text-gray-500 truncate">{pendingQuiz.deck.title} {pendingQuiz.state.currentIndex + 1}/{pendingQuiz.deck.cards.length}</div>
-            </div>
-            <div className="flex gap-2 shrink-0">
-              <button 
-                onClick={() => {
-                  setActiveDeck(pendingQuiz.deck);
-                  setQuizState(pendingQuiz.state);
-                  setPendingQuiz(null);
-                  navigateTo('quiz');
-                }} 
-                className="p-2.5 bg-blue-100 text-blue-600 rounded-full hover:bg-blue-200 transition"
-              >
-                <Play size={20}/>
-              </button>
-              <button 
-                onClick={() => {
-                  localStorage.removeItem(DB_KEY_INCOMPLETE);
-                  setPendingQuiz(null);
-                }} 
-                className="p-2.5 bg-red-100 text-red-600 rounded-full hover:bg-red-200 transition"
-              >
-                <Trash2 size={20}/>
-              </button>
-            </div>
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              transition={{ duration: 0.18, ease: VIEW_EASE }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+            >
+              <div className="p-5">
+                <h2 className="text-lg font-bold text-gray-800 mb-1">你有未完成的測驗</h2>
+                <p className="text-sm text-gray-500 mb-5 truncate">
+                  {pendingQuiz.deck.title}（{Math.min(pendingQuiz.state.currentIndex + 1, pendingQuiz.deck.cards.length)}/{pendingQuiz.deck.cards.length}）
+                </p>
+                <div className="flex flex-col gap-2.5">
+                  <button
+                    type="button"
+                    onClick={resumePendingQuiz}
+                    className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2"
+                  >
+                    <Play size={16} /> 繼續測驗
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPendingModalOpen(false);
+                      navigateTo('import');
+                    }}
+                    className="w-full py-2.5 px-4 bg-orange-100 hover:bg-orange-200 text-orange-800 font-bold rounded-xl transition flex items-center justify-center gap-2"
+                  >
+                    <Upload size={16} /> 前往匯入
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsPendingModalOpen(false)}
+                    className="w-full py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-xl transition"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
@@ -807,7 +937,20 @@ export default function App() {
 
 // --- Views ---
 
-function LandingView({ onSelectWordCards }: { onSelectWordCards: () => void }) {
+function LandingView({
+  onSelectWordCards,
+  pendingQuiz,
+  onOpenPendingModal
+}: {
+  onSelectWordCards: () => void;
+  pendingQuiz: IncompleteQuiz | null;
+  onOpenPendingModal: () => void;
+}) {
+  const pendingCurrent = pendingQuiz
+    ? Math.min(pendingQuiz.state.currentIndex + 1, pendingQuiz.deck.cards.length)
+    : 0;
+  const pendingTotal = pendingQuiz ? pendingQuiz.deck.cards.length : 0;
+
   return (
     <div className="flex flex-col items-center justify-center h-full gap-4 px-4 text-center">
       <div className="bg-blue-100 p-4 rounded-full text-blue-600 mb-2">
@@ -818,15 +961,31 @@ function LandingView({ onSelectWordCards }: { onSelectWordCards: () => void }) {
         <p className="text-gray-500 text-sm">選擇下面的其中一個測驗方式</p>
       </div>
 
-      <button
-        onClick={onSelectWordCards}
-        className="mt-2 w-full max-w-sm bg-orange-100 text-orange-800 rounded-full px-4 py-3 flex items-center gap-3 shadow-sm hover:bg-orange-200 transition"
-      >
-        <div className="w-11 h-11 rounded-full bg-white text-orange-600 flex items-center justify-center shadow-sm">
-          <BookOpen size={20} />
-        </div>
-        <span className="font-bold">單字卡</span>
-      </button>
+      <div className="mt-2 w-full max-w-sm bg-orange-100 text-orange-800 rounded-full px-4 py-3 flex items-center gap-3 shadow-sm hover:bg-orange-200/80 transition">
+        <button
+          type="button"
+          onClick={onSelectWordCards}
+          className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
+        >
+          <div className="w-11 h-11 shrink-0 rounded-full bg-white text-orange-600 flex items-center justify-center shadow-sm">
+            <BookOpen size={20} />
+          </div>
+          <span className="font-bold truncate">單字卡</span>
+        </button>
+
+        {pendingQuiz && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenPendingModal();
+            }}
+            className="shrink-0 ml-auto bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold px-3 py-1.5 rounded-full shadow-sm transition active:scale-95 whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
+          >
+            待完成 {pendingCurrent}/{pendingTotal}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -1145,9 +1304,9 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
   const hasSingleSlice = chartData.length <= 1;
   const gapColor = '#f9fafb';
 
-  const exportJSON = (text: string) => {
-    navigator.clipboard.writeText(text);
-    onShowAlert('已匯出並複製到剪貼簿！');
+  const exportJSON = (title: string, cards: Card[]) => {
+    const payload = buildCleanDeckExport(title, cards);
+    copyTextToClipboard(JSON.stringify(payload, null, 2), '已匯出並複製到剪貼簿！', onShowAlert);
   };
 
   const getMistakesCards = () => record.originalCards.filter((_, i) => !record.results[i]);
@@ -1221,10 +1380,10 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
         <div className="flex flex-col gap-2">
           {/* Note: since "export original" might mean the original imported entire deck, but we only have record.originalCards here. 
               We'll use originalCards for "original". In a real system we'd look up the real original deck from `DB_KEY_DECKS`. */}
-          <button onClick={() => exportJSON(JSON.stringify({ title: record.sourceDeckTitle, cards: record.originalCards }, null, 2))} className="text-sm bg-white border py-2 rounded shadow-sm hover:bg-gray-50 text-left px-4">
+          <button onClick={() => exportJSON(record.sourceDeckTitle, record.originalCards)} className="text-sm bg-white border py-2 rounded shadow-sm hover:bg-gray-50 text-left px-4">
             匯出本次牌組
           </button>
-          <button onClick={() => exportJSON(JSON.stringify({ title: record.sourceDeckTitle + ' 錯題', cards: getMistakesCards() }, null, 2))} className="text-sm bg-white border py-2 rounded shadow-sm hover:bg-gray-50 text-left px-4">
+          <button onClick={() => exportJSON(record.sourceDeckTitle + ' 錯題', getMistakesCards())} className="text-sm bg-white border py-2 rounded shadow-sm hover:bg-gray-50 text-left px-4">
             匯出錯題牌組
           </button>
         </div>
@@ -1233,7 +1392,19 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
   );
 }
 
-function HistoryView({ onStartQuiz, onGlobalBackup, onGlobalRestore, onClearHistory, onClearDecks, onShowAlert, onShowPrompt, onViewRecord }: any) {
+function HistoryView({
+  pendingQuiz,
+  onResumePending,
+  onDiscardPending,
+  onStartQuiz,
+  onGlobalBackup,
+  onGlobalRestore,
+  onClearHistory,
+  onClearDecks,
+  onShowAlert,
+  onShowPrompt,
+  onViewRecord
+}: any) {
   const [history, setHistory] = useState<TestRecord[]>([]);
   const [decks, setDecks] = useState<Deck[]>([]);
 
@@ -1279,7 +1450,8 @@ function HistoryView({ onStartQuiz, onGlobalBackup, onGlobalRestore, onClearHist
             <div className="flex gap-2">
               <button onClick={() => onStartQuiz(dk)} className="p-2 bg-blue-100 text-blue-600 rounded-full hover:bg-blue-200"><Play size={16}/></button>
               <button onClick={() => {
-                navigator.clipboard.writeText(JSON.stringify(dk, null, 2)); onShowAlert('已複製牌組');
+                const payload = buildCleanDeckExport(dk.title, dk.cards);
+                copyTextToClipboard(JSON.stringify(payload, null, 2), '已複製牌組', onShowAlert);
               }} className="p-2 bg-gray-100 text-gray-600 rounded-full hover:bg-gray-200"><Download size={16}/></button>
               <button onClick={() => removeDeckAt(i)} className="p-2 bg-red-100 text-red-600 rounded-full hover:bg-red-200"><Trash2 size={16}/></button>
             </div>
@@ -1289,7 +1461,44 @@ function HistoryView({ onStartQuiz, onGlobalBackup, onGlobalRestore, onClearHist
 
       <h3 className="font-bold text-gray-700 mb-3 border-b pb-2">測驗歷史</h3>
       <div className="flex flex-col gap-3">
-        {history.length === 0 && <div className="text-sm text-gray-400">尚無測驗歷史</div>}
+        {pendingQuiz && (() => {
+          const current = Math.min(pendingQuiz.state.currentIndex + 1, pendingQuiz.deck.cards.length);
+          const total = pendingQuiz.deck.cards.length;
+          return (
+            <div className="bg-orange-50/70 border border-orange-200 rounded-xl p-3 flex flex-col gap-2 shadow-sm text-sm">
+              <div className="flex justify-between items-start gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="shrink-0 text-[11px] font-bold px-2 py-0.5 rounded-full bg-orange-500 text-white">待完成</span>
+                  <span className="font-bold text-gray-800 truncate">{pendingQuiz.deck.title}</span>
+                </div>
+                <span className="shrink-0 text-xs text-orange-700 font-medium">未完成</span>
+              </div>
+              <div className="flex gap-2 text-xs text-gray-600">
+                <span>進度：第 {current} / {total} 題</span>
+              </div>
+              <div className="flex gap-2 mt-1 items-center">
+                <button
+                  onClick={onResumePending}
+                  className="text-xs font-semibold px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded flex items-center gap-1 transition"
+                >
+                  <Play size={12} /> 繼續測驗
+                </button>
+                <button
+                  onClick={() => {
+                    onShowPrompt('確認要刪除此未完成的測驗進度？', () => {
+                      onDiscardPending();
+                      onShowAlert('已刪除未完成的測驗');
+                    }, { submitText: '刪除', isDanger: true, requireInput: false });
+                  }}
+                  className="ml-auto text-xs font-semibold px-2.5 py-1.5 bg-red-100 hover:bg-red-200 text-red-600 rounded flex items-center gap-1 transition"
+                >
+                  <Trash2 size={12} /> 刪除
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+        {history.length === 0 && !pendingQuiz && <div className="text-sm text-gray-400">尚無測驗歷史</div>}
         {history.map(record => (
           <div key={record.id} className="bg-white border rounded-xl p-3 flex flex-col gap-2 shadow-sm text-sm">
             <div className="flex justify-between items-start">
@@ -1315,7 +1524,8 @@ function HistoryView({ onStartQuiz, onGlobalBackup, onGlobalRestore, onClearHist
               <div className="ml-auto flex gap-2 items-center">
                <button onClick={() => onViewRecord(record)} className="text-xs font-semibold px-2 py-1 bg-green-50 text-green-600 rounded flex items-center gap-1"><List size={12}/>詳情</button>
                <button onClick={() => {
-                 navigator.clipboard.writeText(JSON.stringify({ title: record.sourceDeckTitle, cards: record.originalCards }, null, 2)); onShowAlert('已複製測驗牌組');
+                 const payload = buildCleanDeckExport(record.sourceDeckTitle, record.originalCards);
+                 copyTextToClipboard(JSON.stringify(payload, null, 2), '已複製測驗牌組', onShowAlert);
                }} className="text-xs font-semibold px-2 py-1 bg-gray-100 text-gray-700 rounded flex items-center gap-1"><Download size={12}/>匯出</button>
                <button onClick={() => removeHistoryItem(record.id)} className="text-xs font-semibold px-2 py-1 bg-red-100 text-red-600 rounded flex items-center gap-1"><Trash2 size={12}/>刪除</button>
               </div>
