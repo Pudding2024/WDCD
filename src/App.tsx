@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence, MotionConfig, useMotionValue, useTransform, animate } from 'framer-motion';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts';
-import { Download, Upload, Copy, MoreVertical, Play, Check, X, ChevronLeft, ChevronRight, List, Trash2, History as HistoryIcon, Home as HomeIcon, Layers, BookOpen } from 'lucide-react';
+import { Download, Upload, Copy, MoreVertical, Play, Check, X, ChevronLeft, ChevronRight, List, Trash2, Home as HomeIcon, Layers, BookOpen } from 'lucide-react';
 
 // --- Types ---
 interface Card {
@@ -378,7 +378,12 @@ export default function App() {
         decks.push(normalized);
         saveDecks(decks);
         showAlert('匯入成功！');
-        navigateTo('history');
+        const prevStack = navRef.current.history;
+        if (prevStack[prevStack.length - 1] === 'history') {
+          goBack();
+        } else {
+          navigateTo('history', { replace: true });
+        }
       } else {
         showAlert('JSON 格式錯誤，必須包含 title 與 cards 陣列（每張卡須含 front 與 back）。');
       }
@@ -620,7 +625,7 @@ export default function App() {
     if (view === 'landing') {
       return (
         <LandingView
-          onSelectWordCards={() => navigateTo('import')}
+          onSelectWordCards={() => navigateTo('history')}
           pendingQuiz={pendingQuiz}
           onOpenPendingModal={() => setIsPendingModalOpen(true)}
         />
@@ -677,6 +682,7 @@ export default function App() {
           pendingQuiz={pendingQuiz}
           onResumePending={resumePendingQuiz}
           onDiscardPending={discardPendingQuiz}
+          onGoImport={() => navigateTo('import')}
           onStartQuiz={startQuiz}
           onGlobalBackup={handleGlobalBackup}
           onGlobalRestore={handleGlobalRestore}
@@ -702,14 +708,6 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
     <div className="max-w-md mx-auto h-full flex flex-col bg-white shadow-xl relative overflow-hidden">
-      {/* Navbar */}
-      <div className="flex items-center justify-between p-4 border-b bg-white z-30 shadow-sm sticky top-0">
-        <h1 className="font-bold text-xl text-blue-600 truncate">閃卡測驗平台</h1>
-        <div className="flex gap-2 text-gray-600">
-          <button onClick={goHome} aria-label="返回首頁" className="p-2 hover:bg-gray-100 rounded-full transition-colors"><HomeIcon size={20}/></button>
-        </div>
-      </div>
-
       <div className="flex items-center justify-between px-4 py-2 bg-gray-50 border-b border-gray-100/80 z-30 min-h-[44px]">
         <button
           onClick={goBack}
@@ -718,21 +716,13 @@ export default function App() {
         >
           <ChevronLeft size={18} /> 返回
         </button>
-        <AnimatePresence initial={false}>
-          {currentView !== 'history' && (
-            <motion.button
-              key="history-btn"
-              initial={{ opacity: 0, x: 6 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: 6 }}
-              transition={{ duration: 0.18, ease: VIEW_EASE }}
-              onClick={() => navigateTo('history')}
-              className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100"
-            >
-              <HistoryIcon size={18} /> 歷史紀錄
-            </motion.button>
-          )}
-        </AnimatePresence>
+        <button
+          onClick={goHome}
+          aria-label="返回首頁"
+          className="p-2 text-gray-600 hover:bg-gray-100 rounded-full transition-colors"
+        >
+          <HomeIcon size={20} />
+        </button>
       </div>
 
       <div
@@ -843,11 +833,11 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setIsPendingModalOpen(false);
-                      navigateTo('import');
+                      navigateTo('history');
                     }}
                     className="w-full py-2.5 px-4 bg-orange-100 hover:bg-orange-200 text-orange-800 font-bold rounded-xl transition flex items-center justify-center gap-2"
                   >
-                    <Upload size={16} /> 前往匯入
+                    <BookOpen size={16} /> 前往單字卡
                   </button>
                   <button
                     type="button"
@@ -870,7 +860,7 @@ export default function App() {
             initial={{ opacity: 0, y: -20, x: '-50%' }} 
             animate={{ opacity: 1, y: 0, x: '-50%' }} 
             exit={{ opacity: 0, y: -20, x: '-50%' }}
-            className="absolute top-20 left-1/2 z-50 bg-white border border-gray-100 shadow-xl rounded-xl py-3 px-5 flex items-center justify-center pointer-events-none min-w-[250px]"
+            className="absolute top-14 left-1/2 z-50 bg-white border border-gray-100 shadow-xl rounded-xl py-3 px-5 flex items-center justify-center pointer-events-none min-w-[250px]"
           >
             <span className="text-gray-800 font-medium text-sm">{toastMessage}</span>
           </motion.div>
@@ -1396,6 +1386,7 @@ function HistoryView({
   pendingQuiz,
   onResumePending,
   onDiscardPending,
+  onGoImport,
   onStartQuiz,
   onGlobalBackup,
   onGlobalRestore,
@@ -1433,10 +1424,13 @@ function HistoryView({
 
   return (
     <div className="pb-10">
-      <div className="flex justify-between gap-2 mb-6">
-        <button onClick={onGlobalBackup} className="flex-1 bg-gray-800 text-white text-xs font-bold py-2 rounded shadow flex items-center justify-center gap-1"><Download size={14}/> 一鍵備份</button>
-        <button onClick={onGlobalRestore} className="flex-1 bg-gray-200 text-gray-800 text-xs font-bold py-2 rounded shadow flex items-center justify-center gap-1"><Upload size={14}/> 一鍵還原</button>
-      </div>
+      <button
+        type="button"
+        onClick={onGoImport}
+        className="w-full mb-6 bg-blue-600 hover:bg-blue-700 text-white font-bold py-3.5 px-4 rounded-xl shadow-md transition active:scale-[0.99] flex items-center justify-center gap-2"
+      >
+        <Upload size={18} /> 匯入單字卡
+      </button>
 
       <h3 className="font-bold text-gray-700 mb-3 border-b pb-2">匯入的牌組</h3>
       <div className="flex flex-col gap-3 mb-6">
@@ -1534,20 +1528,22 @@ function HistoryView({
         ))}
       </div>
       
-      {(history.length > 0 || decks.length > 0) && (
-        <div className="mt-8 border-t pt-6 flex flex-col gap-3">
-          {decks.length > 0 && (
-            <button onClick={onClearDecks} className="w-full bg-red-100 text-red-600 hover:bg-red-200 font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-2">
-              <Trash2 size={18}/>一鍵刪除匯入排組
-            </button>
-          )}
-          {history.length > 0 && (
-            <button onClick={onClearHistory} className="w-full bg-red-100 text-red-600 hover:bg-red-200 font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-2">
-              <Trash2 size={18}/>一鍵刪除歷史紀錄
-            </button>
-          )}
+      <div className="mt-8 border-t pt-6 flex flex-col gap-3">
+        <div className="flex justify-between gap-2">
+          <button onClick={onGlobalBackup} className="flex-1 bg-gray-800 hover:bg-gray-900 text-white text-sm font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
+            <Download size={16} /> 一鍵備份
+          </button>
+          <button onClick={onGlobalRestore} className="flex-1 bg-gray-200 hover:bg-gray-300 text-gray-800 text-sm font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-1.5">
+            <Upload size={16} /> 一鍵還原
+          </button>
         </div>
-      )}
+        <button onClick={onClearDecks} className="w-full bg-red-100 text-red-600 hover:bg-red-200 font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-2">
+          <Trash2 size={18}/>一鍵刪除匯入排組
+        </button>
+        <button onClick={onClearHistory} className="w-full bg-red-100 text-red-600 hover:bg-red-200 font-bold py-3 rounded-xl shadow-sm transition flex items-center justify-center gap-2">
+          <Trash2 size={18}/>一鍵刪除歷史紀錄
+        </button>
+      </div>
     </div>
   );
 }
