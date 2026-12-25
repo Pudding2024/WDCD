@@ -549,7 +549,13 @@ export default function App() {
     if (!el) return;
 
     const handleTouchStart = (e: TouchEvent) => {
-      if (navRef.current.history.length === 0 || isAnimatingSwipeRef.current) return;
+      if (
+        navRef.current.history.length === 0 ||
+        navRef.current.currentView === 'quiz' ||
+        isAnimatingSwipeRef.current
+      ) {
+        return;
+      }
       if (e.touches.length !== 1) return;
       const touch = e.touches[0];
       const rect = el.getBoundingClientRect();
@@ -618,18 +624,6 @@ export default function App() {
 
       isAnimatingSwipeRef.current = true;
       if (shouldCommit) {
-        if (navRef.current.currentView === 'quiz') {
-          animate(dragX, 0, {
-            duration: 0.22,
-            ease: VIEW_EASE,
-            onComplete: () => {
-              isAnimatingSwipeRef.current = false;
-              setIsSwipeActive(false);
-              setQuizLeaveAction('back');
-            }
-          });
-          return;
-        }
         const remaining = Math.max(0, 1 - offset / gesture.width);
         const duration = Math.max(0.14, Math.min(0.28, remaining * 0.28));
         animate(dragX, gesture.width, {
