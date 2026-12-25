@@ -146,8 +146,6 @@ export default function App() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const viewportWidthRef = useRef(448);
   const isAnimatingSwipeRef = useRef(false);
-  const pendingBackInstantRef = useRef(false);
-  const pendingHomeRef = useRef(false);
   const swipeGestureRef = useRef<{
     active: boolean;
     locked: 'h' | 'v' | null;
@@ -200,61 +198,6 @@ export default function App() {
     }
   }, [activeDeck, quizState, currentView]);
 
-  // Keep browser history synchronized with in-app navigation stack
-  useEffect(() => {
-    if (!window.history.state || typeof window.history.state.__wdcdDepth !== 'number') {
-      window.history.replaceState({ __wdcdView: 'landing', __wdcdDepth: 0 }, '');
-    }
-
-    const handlePopState = (event: PopStateEvent) => {
-      const prev = navRef.current;
-
-      if (pendingHomeRef.current) {
-        pendingHomeRef.current = false;
-        setNav({
-          currentView: 'landing',
-          history: [],
-          direction: -1,
-          instant: false,
-          seq: prev.seq + 1
-        });
-        return;
-      }
-
-      const instant = pendingBackInstantRef.current;
-      pendingBackInstantRef.current = false;
-
-      if (prev.history.length === 0) {
-        if (prev.currentView !== 'landing') {
-          setNav({
-            currentView: 'landing',
-            history: [],
-            direction: -1,
-            instant,
-            seq: prev.seq + 1
-          });
-        }
-        return;
-      }
-
-      const targetDepth = typeof event.state?.__wdcdDepth === 'number'
-        ? Math.max(0, Math.min(event.state.__wdcdDepth, prev.history.length - 1))
-        : prev.history.length - 1;
-      const targetView = prev.history[targetDepth] ?? prev.history[prev.history.length - 1];
-
-      setNav({
-        currentView: targetView,
-        history: prev.history.slice(0, targetDepth),
-        direction: -1,
-        instant,
-        seq: prev.seq + 1
-      });
-    };
-
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
-
   // Reset drag transform in the exact commit frame after a swipe-back swap
   useLayoutEffect(() => {
     if (nav.instant) {
@@ -281,12 +224,6 @@ export default function App() {
     if (prev.currentView === view) return;
 
     const nextHistory = options?.replace ? prev.history : [...prev.history, prev.currentView];
-    const nextState = { __wdcdView: view, __wdcdDepth: nextHistory.length };
-    if (options?.replace) {
-      window.history.replaceState(nextState, '');
-    } else {
-      window.history.pushState(nextState, '');
-    }
 
     setNav({
       currentView: view,
@@ -302,8 +239,14 @@ export default function App() {
     const prev = navRef.current;
     if (prev.history.length === 0) return;
 
-    pendingBackInstantRef.current = false;
-    window.history.back();
+    const targetView = prev.history[prev.history.length - 1];
+    setNav({
+      currentView: targetView,
+      history: prev.history.slice(0, -1),
+      direction: -1,
+      instant: false,
+      seq: prev.seq + 1
+    });
   }, []);
 
   const commitSwipeBack = useCallback(() => {
@@ -314,8 +257,14 @@ export default function App() {
       return;
     }
 
-    pendingBackInstantRef.current = true;
-    window.history.back();
+    const targetView = prev.history[prev.history.length - 1];
+    setNav({
+      currentView: targetView,
+      history: prev.history.slice(0, -1),
+      direction: -1,
+      instant: true,
+      seq: prev.seq + 1
+    });
   }, [dragX]);
 
   const goHome = useCallback(() => {
@@ -323,19 +272,13 @@ export default function App() {
     const prev = navRef.current;
     if (prev.currentView === 'landing' && prev.history.length === 0) return;
 
-    if (prev.history.length > 0) {
-      pendingHomeRef.current = true;
-      window.history.go(-prev.history.length);
-    } else {
-      window.history.replaceState({ __wdcdView: 'landing', __wdcdDepth: 0 }, '');
-      setNav({
-        currentView: 'landing',
-        history: [],
-        direction: -1,
-        instant: false,
-        seq: prev.seq + 1
-      });
-    }
+    setNav({
+      currentView: 'landing',
+      history: [],
+      direction: -1,
+      instant: false,
+      seq: prev.seq + 1
+    });
   }, []);
 
   // Import View
