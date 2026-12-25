@@ -4,10 +4,16 @@ import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } 
 import { Download, Upload, Copy, MoreVertical, Play, Check, X, ChevronLeft, ChevronRight, List, Trash2, Home as HomeIcon, Layers, BookOpen } from 'lucide-react';
 
 // --- Types ---
+interface Tag {
+  color?: string;
+  name?: string;
+}
+
 interface Card {
   front: string;
   back: string;
   note?: string;
+  tag?: Tag[];
 }
 
 interface Deck {
@@ -63,6 +69,27 @@ const shuffleArray = <T,>(input: T[]): T[] => {
 
 const stripBomAndTrim = (input: string) => input.replace(/^\uFEFF/, '').trim();
 
+const HEX_COLOR_REGEX = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+const sanitizeTags = (rawTags: unknown): Tag[] | undefined => {
+  if (!Array.isArray(rawTags)) return undefined;
+  const cleanTags: Tag[] = [];
+  for (const item of rawTags) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const candidate = item as Record<string, unknown>;
+    const rawColor = typeof candidate.color === 'string' ? candidate.color.trim() : '';
+    const rawName = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+    const color = HEX_COLOR_REGEX.test(rawColor) ? rawColor : undefined;
+    const name = rawName !== '' ? rawName : undefined;
+    if (!color && !name) continue;
+    const tag: Tag = {};
+    if (color) tag.color = color;
+    if (name) tag.name = name;
+    cleanTags.push(tag);
+  }
+  return cleanTags.length > 0 ? cleanTags : undefined;
+};
+
 const sanitizeCard = (card: unknown): Card | null => {
   if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
   const candidate = card as Record<string, unknown>;
@@ -70,6 +97,10 @@ const sanitizeCard = (card: unknown): Card | null => {
   const clean: Card = { front: candidate.front, back: candidate.back };
   if (typeof candidate.note === 'string') {
     clean.note = candidate.note;
+  }
+  const cleanTags = sanitizeTags(candidate.tag);
+  if (cleanTags) {
+    clean.tag = cleanTags;
   }
   return clean;
 };
@@ -80,6 +111,10 @@ const buildCleanDeckExport = (title: string, cards: Card[]): { title: string; ca
     const clean: Card = { front: card.front, back: card.back };
     if (typeof card.note === 'string') {
       clean.note = card.note;
+    }
+    const cleanTags = sanitizeTags(card.tag);
+    if (cleanTags) {
+      clean.tag = cleanTags;
     }
     return clean;
   })
@@ -444,9 +479,27 @@ export default function App() {
     const example = {
       title: "Unit 20 必備單字與衍生詞組集",
       cards: [
-        { "front": "admire", "back": "欣賞；讚賞；佩服 (v.)" },
-        { "front": "budget airline", "back": "廉價航空" },
-        { "front": "automobile", "back": "汽車 (n.)", "note": "The automobile industry has seen significant growth in the past decade.（汽車工業在過去十年中有了顯著的成長）" }
+        {
+          "front": "admire",
+          "back": "欣賞；讚賞；佩服 (v.)",
+          "tag": [
+            { "color": "#3b82f6", "name": "動詞" },
+            { "color": "#ef4444", "name": "高頻" }
+          ]
+        },
+        {
+          "front": "budget airline",
+          "back": "廉價航空",
+          "tag": [
+            { "color": "#f59e0b" },
+            { "name": "旅遊" }
+          ]
+        },
+        {
+          "front": "automobile",
+          "back": "汽車 (n.)",
+          "note": "The automobile industry has seen significant growth in the past decade.（汽車工業在過去十年中有了顯著的成長）"
+        }
       ]
     };
     copyTextToClipboard(JSON.stringify(example, null, 2), '範例已複製到剪貼簿！', showAlert);
@@ -1008,6 +1061,192 @@ export default function App() {
   );
 }
 
+// --- Shared Tag Components ---
+
+function TagPill({
+  tag,
+  size = 'md',
+  surface = 'front'
+}: {
+  tag: Tag;
+  size?: 'sm' | 'md';
+  surface?: 'front' | 'back' | 'list';
+}) {
+  const hasColor = Boolean(tag.color);
+  const hasName = Boolean(tag.name);
+  if (!hasColor && !hasName) return null;
+
+  const surfaceClass =
+    surface === 'back'
+      ? 'bg-white/90 border-indigo-200/80 text-indigo-800'
+      : 'bg-slate-100/95 border-slate-200/80 text-slate-700';
+
+  const dotSizeClass = size === 'sm' ? 'w-2 h-2' : 'w-2.5 h-2.5';
+
+  if (hasColor && !hasName) {
+    const circleSizeClass = size === 'sm' ? 'w-[18px] h-[18px]' : 'w-6 h-6';
+    return (
+      <span
+        title={tag.color}
+        aria-label={`標籤色碼 ${tag.color}`}
+        className={`shrink-0 inline-flex items-center justify-center rounded-full border ${circleSizeClass} ${surfaceClass}`}
+      >
+        <span
+          className={`rounded-full ring-1 ring-black/10 ${dotSizeClass}`}
+          style={{ backgroundColor: tag.color }}
+        />
+      </span>
+    );
+  }
+
+  const pillSizeClass =
+    size === 'sm'
+      ? 'px-2 py-0.5 text-[11px] leading-tight gap-1'
+      : 'px-2.5 py-1 text-xs leading-tight gap-1.5';
+
+  return (
+    <span
+      className={`shrink-0 inline-flex items-center rounded-full border font-medium whitespace-nowrap ${pillSizeClass} ${surfaceClass}`}
+    >
+      {hasColor && (
+        <span
+          className={`shrink-0 rounded-full ring-1 ring-black/10 ${dotSizeClass}`}
+          style={{ backgroundColor: tag.color }}
+        />
+      )}
+      <span>{tag.name}</span>
+    </span>
+  );
+}
+
+function TagScrollStrip({
+  tags,
+  size = 'md',
+  surface = 'front',
+  align = 'left',
+  isolateGesture = false,
+  interactive = true
+}: {
+  tags: Tag[];
+  size?: 'sm' | 'md';
+  surface?: 'front' | 'back' | 'list';
+  align?: 'left' | 'right';
+  isolateGesture?: boolean;
+  interactive?: boolean;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const [scrollMeta, setScrollMeta] = useState({
+    isOverflowing: false,
+    canScrollLeft: false,
+    canScrollRight: false
+  });
+
+  const validTags = sanitizeTags(tags);
+
+  const measure = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const overflows = el.scrollWidth > el.clientWidth + 1;
+    const canScrollLeft = overflows && el.scrollLeft > 1;
+    const canScrollRight = overflows && el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setScrollMeta((prev) =>
+      prev.isOverflowing === overflows &&
+      prev.canScrollLeft === canScrollLeft &&
+      prev.canScrollRight === canScrollRight
+        ? prev
+        : { isOverflowing: overflows, canScrollLeft, canScrollRight }
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    measure();
+  }, [measure, tags]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    const track = trackRef.current;
+    if (!el) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        el.scrollLeft += e.deltaY;
+        e.preventDefault();
+        e.stopPropagation();
+        measure();
+      } else if (Math.abs(e.deltaX) > 0) {
+        e.stopPropagation();
+      }
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measure()) : null;
+    observer?.observe(el);
+    if (track) observer?.observe(track);
+
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+      observer?.disconnect();
+    };
+  }, [measure]);
+
+  if (!validTags || validTags.length === 0) return null;
+
+  const { isOverflowing, canScrollLeft, canScrollRight } = scrollMeta;
+  const fadeFromClass = surface === 'back' ? 'from-indigo-50' : 'from-white';
+  const stopIfOverflowing = (e: React.SyntheticEvent) => {
+    if (isolateGesture && isOverflowing) {
+      e.stopPropagation();
+    }
+  };
+
+  return (
+    <div
+      className={`relative max-w-full ${align === 'right' ? 'w-fit ml-auto' : 'w-full'} ${
+        !interactive ? 'pointer-events-none' : ''
+      }`}
+    >
+      <div
+        ref={scrollRef}
+        onScroll={measure}
+        onPointerDown={stopIfOverflowing}
+        onTouchStart={stopIfOverflowing}
+        onClick={stopIfOverflowing}
+        style={{
+          touchAction: isOverflowing ? 'pan-x' : undefined,
+          overscrollBehaviorX: isOverflowing ? 'contain' : undefined
+        }}
+        className={`w-full ${isOverflowing ? 'overflow-x-auto no-scrollbar' : 'overflow-hidden'}`}
+      >
+        <div
+          ref={trackRef}
+          className={`flex items-center flex-nowrap w-max ${size === 'sm' ? 'gap-1' : 'gap-1.5'}`}
+        >
+          {validTags.map((tag, index) => (
+            <TagPill key={index} tag={tag} size={size} surface={surface} />
+          ))}
+        </div>
+      </div>
+
+      {isOverflowing && canScrollLeft && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r ${fadeFromClass} to-transparent`}
+        />
+      )}
+      {isOverflowing && canScrollRight && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l ${fadeFromClass} to-transparent`}
+        />
+      )}
+    </div>
+  );
+}
+
 // --- Views ---
 
 function LandingView({
@@ -1247,6 +1486,8 @@ function QuizView({
 
   if (isFinished) return null;
 
+  const validCardTags = sanitizeTags(card.tag);
+
   return (
     <div className="flex flex-col h-full">
       <div className="flex justify-between items-center mb-4">
@@ -1301,7 +1542,11 @@ function QuizView({
               }}
             >
               {/* Front */}
-              <div className="absolute w-full h-full bg-white rounded-2xl shadow-lg border-2 border-slate-100 p-6 flex items-center justify-center backface-hidden">
+              <div
+                className={`absolute w-full h-full bg-white rounded-2xl shadow-lg border-2 border-slate-100 p-6 flex items-center justify-center backface-hidden ${
+                  validCardTags ? 'pb-14' : ''
+                }`}
+              >
                 <h2 className="text-3xl font-bold text-center text-slate-800 break-words">{card.front}</h2>
                 <div
                   ref={menuRef}
@@ -1333,10 +1578,39 @@ function QuizView({
                     </div>
                   )}
                 </div>
+                {validCardTags && (
+                  <div className="absolute bottom-4 left-4 right-4 z-10">
+                    <TagScrollStrip
+                      tags={validCardTags}
+                      size="md"
+                      surface="front"
+                      align="left"
+                      isolateGesture
+                      interactive={!isFlipped}
+                    />
+                  </div>
+                )}
               </div>
               {/* Back */}
-              <div className="absolute w-full h-full bg-indigo-50 rounded-2xl shadow-lg border-2 border-indigo-100 p-6 flex flex-col items-center justify-center backface-hidden" style={{ transform: 'rotateY(180deg)' }}>
+              <div
+                className={`absolute w-full h-full bg-indigo-50 rounded-2xl shadow-lg border-2 border-indigo-100 p-6 flex flex-col items-center justify-center backface-hidden ${
+                  validCardTags ? 'pb-14' : ''
+                }`}
+                style={{ transform: 'rotateY(180deg)' }}
+              >
                 <h2 className="text-3xl font-bold text-center text-indigo-900 break-words">{card.back}</h2>
+                {validCardTags && (
+                  <div className="absolute bottom-4 left-4 right-4 z-10">
+                    <TagScrollStrip
+                      tags={validCardTags}
+                      size="md"
+                      surface="back"
+                      align="left"
+                      isolateGesture
+                      interactive={isFlipped}
+                    />
+                  </div>
+                )}
               </div>
             </motion.div>
           </motion.div>
@@ -1435,16 +1709,26 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
           <List size={20} className="text-gray-400" />
         </summary>
         <div className="divide-y max-h-64 overflow-y-auto">
-          {record.originalCards.map((c, i) => (
-            <div key={i} className="p-4 text-sm flex items-start gap-3">
-              <div className={`mt-1 flex-shrink-0 w-3 h-3 rounded-full ${record.results[i] ? 'bg-green-500' : 'bg-red-500'}`} />
-              <div className="flex-1">
-                <div className="font-bold">{c.front}</div>
-                <div className="text-gray-600 mb-1">{c.back}</div>
-                {c.note && <div className="text-xs text-amber-600 bg-amber-50 p-2 rounded w-full">註解：{c.note}</div>}
+          {record.originalCards.map((c, i) => {
+            const validCardTags = sanitizeTags(c.tag);
+            return (
+              <div key={i} className="p-4 text-sm flex items-start gap-3">
+                <div className={`mt-1.5 flex-shrink-0 w-3 h-3 rounded-full ${record.results[i] ? 'bg-green-500' : 'bg-red-500'}`} />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <div className="font-bold min-w-0 break-words flex-1">{c.front}</div>
+                    {validCardTags && (
+                      <div className="min-w-0 max-w-[55%] shrink-0">
+                        <TagScrollStrip tags={validCardTags} size="sm" surface="list" align="right" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-gray-600 mb-1 break-words">{c.back}</div>
+                  {c.note && <div className="text-xs text-amber-600 bg-amber-50 p-2 rounded w-full">註解：{c.note}</div>}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </details>
 
