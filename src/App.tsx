@@ -218,6 +218,7 @@ export default function App() {
   const [isSwipeActive, setIsSwipeActive] = useState(false);
   const [pendingQuiz, setPendingQuiz] = useState<IncompleteQuiz | null>(null);
   const [isPendingModalOpen, setIsPendingModalOpen] = useState(false);
+  const [quizLeaveAction, setQuizLeaveAction] = useState<'back' | 'home' | null>(null);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -366,6 +367,38 @@ export default function App() {
       seq: prev.seq + 1
     });
   }, []);
+
+  const handleBackButtonClick = useCallback(() => {
+    if (isAnimatingSwipeRef.current) return;
+    const prev = navRef.current;
+    if (prev.history.length === 0) return;
+    if (prev.currentView === 'quiz') {
+      setQuizLeaveAction('back');
+      return;
+    }
+    goBack();
+  }, [goBack]);
+
+  const handleHomeButtonClick = useCallback(() => {
+    if (isAnimatingSwipeRef.current) return;
+    const prev = navRef.current;
+    if (prev.currentView === 'landing' && prev.history.length === 0) return;
+    if (prev.currentView === 'quiz') {
+      setQuizLeaveAction('home');
+      return;
+    }
+    goHome();
+  }, [goHome]);
+
+  const confirmLeaveQuiz = useCallback(() => {
+    const action = quizLeaveAction;
+    setQuizLeaveAction(null);
+    if (action === 'home') {
+      goHome();
+    } else if (action === 'back') {
+      goBack();
+    }
+  }, [quizLeaveAction, goHome, goBack]);
 
   // Import View
   const processImportData = (jsonString: string) => {
@@ -585,6 +618,18 @@ export default function App() {
 
       isAnimatingSwipeRef.current = true;
       if (shouldCommit) {
+        if (navRef.current.currentView === 'quiz') {
+          animate(dragX, 0, {
+            duration: 0.22,
+            ease: VIEW_EASE,
+            onComplete: () => {
+              isAnimatingSwipeRef.current = false;
+              setIsSwipeActive(false);
+              setQuizLeaveAction('back');
+            }
+          });
+          return;
+        }
         const remaining = Math.max(0, 1 - offset / gesture.width);
         const duration = Math.max(0.14, Math.min(0.28, remaining * 0.28));
         animate(dragX, gesture.width, {
@@ -710,14 +755,14 @@ export default function App() {
     <div className="max-w-md mx-auto h-full flex flex-col bg-white shadow-xl relative overflow-hidden">
       <div className="flex items-center justify-between px-4 py-2 bg-gray-50 border-b border-gray-100/80 z-30 min-h-[44px]">
         <button
-          onClick={goBack}
+          onClick={handleBackButtonClick}
           disabled={!canGoBack}
           className="flex items-center gap-1 text-sm font-medium text-gray-600 px-2 py-1 rounded-lg hover:bg-gray-100 transition-opacity duration-200 disabled:opacity-40 disabled:pointer-events-none"
         >
           <ChevronLeft size={18} /> 返回
         </button>
         <button
-          onClick={goHome}
+          onClick={handleHomeButtonClick}
           aria-label="返回首頁"
           className="p-2 text-gray-600 hover:bg-gray-100 rounded-full transition-colors"
         >
@@ -845,6 +890,50 @@ export default function App() {
                     className="w-full py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-xl transition"
                   >
                     取消
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Quiz Leave Confirmation Modal */}
+      <AnimatePresence>
+        {quizLeaveAction && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={() => setQuizLeaveAction(null)}
+            className="absolute inset-0 z-50 bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              transition={{ duration: 0.18, ease: VIEW_EASE }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+            >
+              <div className="p-5">
+                <h2 className="text-lg font-bold text-gray-800 mb-2">要暫離目前測驗嗎？</h2>
+                <p className="text-sm text-gray-500 mb-5">目前的作答進度會自動保留，之後可以隨時回來繼續。</p>
+                <div className="flex gap-3 justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setQuizLeaveAction(null)}
+                    className="px-4 py-2 font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition"
+                  >
+                    繼續測驗
+                  </button>
+                  <button
+                    type="button"
+                    onClick={confirmLeaveQuiz}
+                    className="px-4 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow transition"
+                  >
+                    暫時離開
                   </button>
                 </div>
               </div>
