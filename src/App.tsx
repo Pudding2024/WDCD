@@ -1,7 +1,18 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence, MotionConfig, useMotionValue, useTransform, animate } from 'framer-motion';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts';
 import { Download, Upload, Copy, MoreVertical, Play, Check, X, ChevronLeft, ChevronRight, List, Trash2, Home as HomeIcon, Layers, BookOpen } from 'lucide-react';
+import {
+  DeckLibrarySection,
+  ensureDeckIds,
+  getFolders,
+  saveFolders,
+  getLibraryPrefs,
+  saveLibraryPrefs,
+  sanitizeFolders,
+  sanitizeLibraryPrefs
+} from './components/DeckLibrarySection';
 
 // --- Types ---
 interface Tag {
@@ -17,11 +28,14 @@ interface Card {
 }
 
 interface Deck {
+  id?: string;
   title: string;
   cards: Card[];
   rootTitle?: string;
   rootCards?: Card[];
   importedAt?: string;
+  folderId?: string | null;
+  order?: number;
 }
 
 interface TestRecord {
@@ -133,6 +147,7 @@ const normalizeImportedDeck = (raw: unknown): Deck | null => {
     cleanCards.push(cleanCard);
   }
   return {
+    id: generateId(),
     title: candidate.title,
     cards: cleanCards,
     importedAt: getTimestamp()
@@ -172,6 +187,42 @@ const parseIncompleteQuiz = (raw: string | null): IncompleteQuiz | null => {
   } catch {
     return null;
   }
+};
+
+const MISTAKE_SUFFIX_REGEX = /(?:\s*\(錯題\)|\s+錯題)+$/;
+
+const stripMistakeSuffix = (title: string): string => {
+  const stripped = title.replace(MISTAKE_SUFFIX_REGEX, '').trim();
+  return stripped || title;
+};
+
+const makeMistakeTitle = (title: string): string => `${stripMistakeSuffix(title)} (錯題)`;
+
+const resolveRootDeck = (record: TestRecord, importedDecks: Deck[]): { rootTitle: string; rootCards: Card[] } => {
+  if (Array.isArray(record.rootCards) && record.rootCards.length > record.originalCards.length) {
+    return {
+      rootTitle: record.rootTitle || stripMistakeSuffix(record.sourceDeckTitle),
+      rootCards: record.rootCards
+    };
+  }
+
+  if (MISTAKE_SUFFIX_REGEX.test(record.sourceDeckTitle)) {
+    const baseTitle = stripMistakeSuffix(record.sourceDeckTitle);
+    const matched = importedDecks
+      .filter((deck) => deck.title === baseTitle && deck.cards.length >= record.originalCards.length)
+      .sort((a, b) => b.cards.length - a.cards.length)[0];
+    if (matched) {
+      return {
+        rootTitle: matched.title,
+        rootCards: matched.cards
+      };
+    }
+  }
+
+  return {
+    rootTitle: record.rootTitle || record.sourceDeckTitle,
+    rootCards: record.rootCards || record.originalCards
+  };
 };
 
 const SWIPE_EDGE_PX = 28;
@@ -261,6 +312,7 @@ export default function App() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const viewportWidthRef = useRef(448);
   const isAnimatingSwipeRef = useRef(false);
+  const isLibraryEditingRef = useRef(false);
   const swipeGestureRef = useRef<{
     active: boolean;
     locked: 'h' | 'v' | null;
@@ -329,14 +381,14 @@ export default function App() {
   }, [nav.seq, nav.instant, dragX]);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [promptConfig, setPromptConfig] = useState<{isOpen: boolean, title: string, onSubmit: (val: string) => void, submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean} | null>(null);
+  const [promptConfig, setPromptConfig] = useState<{isOpen: boolean, title: string, onSubmit: (val: string) => void, submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean, defaultValue?: string} | null>(null);
 
   const showAlert = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  const showPrompt = (title: string, onSubmit: (val: string) => void, options?: { submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean }) => {
+  const showPrompt = (title: string, onSubmit: (val: string) => void, options?: { submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean, defaultValue?: string }) => {
     setPromptConfig({ isOpen: true, title, onSubmit, ...options });
   };
 
@@ -547,7 +599,12 @@ export default function App() {
   };
 
   const handleGlobalBackup = () => {
-    const data = { decks: getDecks(), history: getHistory() };
+    const data = {
+      decks: getDecks(),
+      history: getHistory(),
+      folders: getFolders(),
+      libraryPrefs: getLibraryPrefs()
+    };
     copyTextToClipboard(
       JSON.stringify(data, null, 2),
       '全部資料已複製到剪貼簿！可以儲存成檔案備份。',
@@ -560,8 +617,15 @@ export default function App() {
       try {
         const data = JSON.parse(stripBomAndTrim(input));
         if (data && typeof data === 'object' && Array.isArray(data.decks) && Array.isArray(data.history)) {
-          saveDecks(data.decks);
+          const { decks: normalizedDecks } = ensureDeckIds(data.decks);
+          saveDecks(normalizedDecks as Deck[]);
           saveHistory(data.history);
+          if (Array.isArray(data.folders)) {
+            saveFolders(sanitizeFolders(data.folders));
+          }
+          if (data.libraryPrefs && typeof data.libraryPrefs === 'object') {
+            saveLibraryPrefs(sanitizeLibraryPrefs(data.libraryPrefs));
+          }
           showAlert('還原成功！');
           setHistoryKey((prev: number) => prev + 1);
           navigateTo('history'); // refresh
@@ -588,6 +652,11 @@ export default function App() {
     showPrompt('請輸入「確認刪除匯入的排組」以清空所有牌組', (input) => {
       if (input.trim() === '確認刪除匯入的排組') {
         saveDecks([]);
+        const prefs = getLibraryPrefs();
+        saveLibraryPrefs({
+          ...prefs,
+          mixedRootOrder: prefs.mixedRootOrder.filter((key) => !key.startsWith('deck:'))
+        });
         setHistoryKey((prev: number) => prev + 1);
         showAlert('匯入的排組已清空');
       } else {
@@ -605,6 +674,7 @@ export default function App() {
       if (
         navRef.current.history.length === 0 ||
         navRef.current.currentView === 'quiz' ||
+        isLibraryEditingRef.current ||
         isAnimatingSwipeRef.current
       ) {
         return;
@@ -755,11 +825,12 @@ export default function App() {
             if (isRoot) {
               startQuiz({ title, cards });
             } else {
+              const resolvedRoot = resolveRootDeck(activeTestRecord, getDecks());
               startQuiz({
                 title,
                 cards,
-                rootTitle: activeTestRecord.rootTitle || activeTestRecord.sourceDeckTitle,
-                rootCards: activeTestRecord.rootCards || activeTestRecord.originalCards
+                rootTitle: resolvedRoot.rootTitle,
+                rootCards: resolvedRoot.rootCards
               });
             }
           }}
@@ -782,6 +853,10 @@ export default function App() {
           onClearDecks={handleClearDecks}
           onShowAlert={showAlert}
           onShowPrompt={showPrompt}
+          isPreview={isPreview}
+          onEditModeChange={(editing: boolean) => {
+            isLibraryEditingRef.current = editing;
+          }}
           onViewRecord={(record: any) => {
             setActiveTestRecord(record);
             navigateTo('result');
@@ -890,122 +965,131 @@ export default function App() {
 
 
       {/* Pending Quiz 3-Option Modal */}
-      <AnimatePresence>
-        {isPendingModalOpen && pendingQuiz && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            onClick={() => setIsPendingModalOpen(false)}
-            className="absolute inset-0 z-50 bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
-          >
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {isPendingModalOpen && pendingQuiz && (
             <motion.div
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-              transition={{ duration: 0.18, ease: VIEW_EASE }}
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={() => setIsPendingModalOpen(false)}
+              className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
             >
-              <div className="p-5">
-                <h2 className="text-lg font-bold text-gray-800 mb-1">你有未完成的測驗</h2>
-                <p className="text-sm text-gray-500 mb-5 truncate">
-                  {pendingQuiz.deck.title}（{Math.min(pendingQuiz.state.currentIndex + 1, pendingQuiz.deck.cards.length)}/{pendingQuiz.deck.cards.length}）
-                </p>
-                <div className="flex flex-col gap-2.5">
-                  <button
-                    type="button"
-                    onClick={resumePendingQuiz}
-                    className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2"
-                  >
-                    <Play size={16} /> 繼續測驗
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPendingModalOpen(false);
-                      navigateTo('history');
-                    }}
-                    className="w-full py-2.5 px-4 bg-orange-100 hover:bg-orange-200 text-orange-800 font-bold rounded-xl transition flex items-center justify-center gap-2"
-                  >
-                    <BookOpen size={16} /> 前往單字卡
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsPendingModalOpen(false)}
-                    className="w-full py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-xl transition"
-                  >
-                    取消
-                  </button>
+              <motion.div
+                initial={{ scale: 0.95, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.95, opacity: 0 }}
+                transition={{ duration: 0.18, ease: VIEW_EASE }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+              >
+                <div className="p-5">
+                  <h2 className="text-lg font-bold text-gray-800 mb-1">你有未完成的測驗</h2>
+                  <p className="text-sm text-gray-500 mb-5 truncate">
+                    {pendingQuiz.deck.title}（{Math.min(pendingQuiz.state.currentIndex + 1, pendingQuiz.deck.cards.length)}/{pendingQuiz.deck.cards.length}）
+                  </p>
+                  <div className="flex flex-col gap-2.5">
+                    <button
+                      type="button"
+                      onClick={resumePendingQuiz}
+                      className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow transition flex items-center justify-center gap-2"
+                    >
+                      <Play size={16} /> 繼續測驗
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPendingModalOpen(false);
+                        navigateTo('history');
+                      }}
+                      className="w-full py-2.5 px-4 bg-orange-100 hover:bg-orange-200 text-orange-800 font-bold rounded-xl transition flex items-center justify-center gap-2"
+                    >
+                      <BookOpen size={16} /> 前往單字卡
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsPendingModalOpen(false)}
+                      className="w-full py-2.5 px-4 bg-gray-100 hover:bg-gray-200 text-gray-600 font-medium rounded-xl transition"
+                    >
+                      取消
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </motion.div>
             </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          )}
+        </AnimatePresence>,
+        document.body
+      )}
 
       {/* Quiz Leave Confirmation Modal */}
-      <AnimatePresence>
-        {quizLeaveAction && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            onClick={() => setQuizLeaveAction(null)}
-            className="absolute inset-0 z-50 bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
-          >
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {quizLeaveAction && (
             <motion.div
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-              transition={{ duration: 0.18, ease: VIEW_EASE }}
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              onClick={() => setQuizLeaveAction(null)}
+              className="fixed inset-0 z-[60] bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm"
             >
-              <div className="p-5">
-                <h2 className="text-lg font-bold text-gray-800 mb-2">要暫離目前測驗嗎？</h2>
-                <p className="text-sm text-gray-500 mb-5">目前的作答進度會自動保留，之後可以隨時回來繼續。</p>
-                <div className="flex gap-3 justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setQuizLeaveAction(null)}
-                    className="px-4 py-2 font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition"
-                  >
-                    繼續測驗
-                  </button>
-                  <button
-                    type="button"
-                    onClick={confirmLeaveQuiz}
-                    className="px-4 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow transition"
-                  >
-                    暫時離開
-                  </button>
+              <motion.div
+                initial={{ scale: 0.95, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.95, opacity: 0 }}
+                transition={{ duration: 0.18, ease: VIEW_EASE }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-2xl shadow-2xl w-full max-w-sm overflow-hidden"
+              >
+                <div className="p-5">
+                  <h2 className="text-lg font-bold text-gray-800 mb-2">要暫離目前測驗嗎？</h2>
+                  <p className="text-sm text-gray-500 mb-5">目前的作答進度會自動保留，之後可以隨時回來繼續。</p>
+                  <div className="flex gap-3 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setQuizLeaveAction(null)}
+                      className="px-4 py-2 font-medium text-gray-600 hover:bg-gray-100 rounded-lg transition"
+                    >
+                      繼續測驗
+                    </button>
+                    <button
+                      type="button"
+                      onClick={confirmLeaveQuiz}
+                      className="px-4 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow transition"
+                    >
+                      暫時離開
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </motion.div>
             </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          )}
+        </AnimatePresence>,
+        document.body
+      )}
 
       {/* Custom Toast */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div 
-            initial={{ opacity: 0, y: -20, x: '-50%' }} 
-            animate={{ opacity: 1, y: 0, x: '-50%' }} 
-            exit={{ opacity: 0, y: -20, x: '-50%' }}
-            className="absolute top-14 left-1/2 z-50 bg-white border border-gray-100 shadow-xl rounded-xl py-3 px-5 flex items-center justify-center pointer-events-none min-w-[250px]"
-          >
-            <span className="text-gray-800 font-medium text-sm">{toastMessage}</span>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div 
+              initial={{ opacity: 0, y: -20, x: '-50%' }} 
+              animate={{ opacity: 1, y: 0, x: '-50%' }} 
+              exit={{ opacity: 0, y: -20, x: '-50%' }}
+              className="fixed top-14 left-1/2 z-[80] bg-white border border-gray-100 shadow-xl rounded-xl py-3 px-5 flex items-center justify-center pointer-events-none min-w-[250px] max-w-[calc(100vw-2rem)]"
+            >
+              <span className="text-gray-800 font-medium text-sm text-center">{toastMessage}</span>
+            </motion.div>
+          )}
+        </AnimatePresence>,
+        document.body
+      )}
 
       {/* Custom Prompt Modal */}
-      {promptConfig?.isOpen && (
-        <div className="absolute inset-0 z-50 bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm">
+      {typeof document !== 'undefined' && promptConfig?.isOpen && createPortal(
+        <div className="fixed inset-0 z-[70] bg-black/40 flex items-center justify-center p-4 backdrop-blur-sm">
           <motion.div 
             initial={{ scale: 0.95, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
@@ -1033,6 +1117,7 @@ export default function App() {
                     <input 
                       type="text"
                       name="promptInput"
+                      defaultValue={promptConfig.defaultValue ?? ''}
                       className={`w-full p-3 border rounded-xl focus:ring-2 focus:outline-none mb-4 text-sm ${promptConfig.isDanger ? 'focus:ring-red-500 border-red-300' : 'focus:ring-blue-500'}`}
                       placeholder="請在此輸入..."
                       autoFocus
@@ -1041,6 +1126,7 @@ export default function App() {
                   ) : (
                     <textarea 
                       name="promptInput"
+                      defaultValue={promptConfig.defaultValue ?? ''}
                       className={`w-full h-32 p-3 border rounded-xl focus:ring-2 focus:outline-none mb-4 resize-none text-sm ${promptConfig.isDanger ? 'focus:ring-red-500 border-red-300' : 'focus:ring-blue-500'}`}
                       placeholder="請在此輸入..."
                       autoFocus
@@ -1054,7 +1140,8 @@ export default function App() {
               </form>
             </div>
           </motion.div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
     </MotionConfig>
@@ -1651,6 +1738,7 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
   const total = record.originalCards.length;
   const correct = Object.values(record.results).filter(v => v).length;
   const incorrect = total - correct;
+  const resolvedRoot = useMemo(() => resolveRootDeck(record, getDecks()), [record]);
 
   const data = [
     { name: '會', value: correct, color: '#22c55e' },
@@ -1697,15 +1785,15 @@ function ResultView({ record, onRetest, onShowAlert, isPreview = false }: { reco
       </div>
 
       <div className="mt-8 flex flex-col gap-3">
-        <button className="bg-blue-600 text-white font-bold py-3 px-4 rounded-xl shadow-md w-full" onClick={() => onRetest(record.rootCards || record.originalCards, record.rootTitle || record.sourceDeckTitle, true)}>
+        <button className="bg-blue-600 text-white font-bold py-3 px-4 rounded-xl shadow-md w-full" onClick={() => onRetest(resolvedRoot.rootCards, resolvedRoot.rootTitle, true)}>
           再考一次 (完整)
         </button>
         {incorrect > 0 && (
-          <button className="bg-rose-500 text-white font-bold py-3 px-4 rounded-xl shadow-md w-full" onClick={() => onRetest(getMistakesCards(), record.sourceDeckTitle + ' (錯題)')}>
+          <button className="bg-rose-500 text-white font-bold py-3 px-4 rounded-xl shadow-md w-full" onClick={() => onRetest(getMistakesCards(), makeMistakeTitle(record.sourceDeckTitle))}>
             考錯題 ({incorrect})
           </button>
         )}
-        {record.rootCards && record.rootCards.length !== record.originalCards.length && (
+        {resolvedRoot.rootCards.length !== record.originalCards.length && (
           <button className="bg-indigo-600 text-white font-bold py-3 px-4 rounded-xl shadow-md w-full" onClick={() => onRetest(record.originalCards, record.sourceDeckTitle)}>
             再考一次 (本次)
           </button>
@@ -1770,24 +1858,21 @@ function HistoryView({
   onClearDecks,
   onShowAlert,
   onShowPrompt,
-  onViewRecord
+  onViewRecord,
+  isPreview = false,
+  onEditModeChange
 }: any) {
   const [history, setHistory] = useState<TestRecord[]>([]);
   const [decks, setDecks] = useState<Deck[]>([]);
 
   useEffect(() => {
     setHistory(getHistory().reverse());
-    setDecks(getDecks());
+    const { decks: migratedDecks, changed } = ensureDeckIds(getDecks());
+    if (changed) {
+      saveDecks(migratedDecks as Deck[]);
+    }
+    setDecks(migratedDecks as Deck[]);
   }, []);
-
-  const removeDeckAt = (idx: number) => {
-    onShowPrompt('確認要刪除此匯入的排組？', () => {
-      const newDecks = decks.filter((_, i) => i !== idx);
-      saveDecks(newDecks);
-      setDecks(newDecks);
-      onShowAlert('已刪除匯入的排組');
-    }, { submitText: '刪除', isDanger: true, requireInput: false });
-  };
 
   const removeHistoryItem = (id: string) => {
     onShowPrompt('確認要刪除此筆測驗歷史？', () => {
@@ -1808,26 +1893,22 @@ function HistoryView({
         <Upload size={18} /> 匯入單字卡
       </button>
 
-      <h3 className="font-bold text-gray-700 mb-3 border-b pb-2">匯入的牌組</h3>
-      <div className="flex flex-col gap-3 mb-6">
-        {decks.length === 0 && <div className="text-sm text-gray-400">尚無匯入牌組</div>}
-        {decks.map((dk, i) => (
-          <div key={i} className="bg-white border rounded-xl p-4 shadow-sm flex items-center justify-between">
-            <div className="flex flex-col">
-              <div className="font-bold truncate max-w-[200px]">{dk.title} <span className="text-xs text-gray-400 font-normal ml-1">({dk.cards.length})</span></div>
-              {dk.importedAt && <div className="text-xs text-gray-400 mt-1">{dk.importedAt}</div>}
-            </div>
-            <div className="flex gap-2">
-              <button onClick={() => onStartQuiz(dk)} className="p-2 bg-blue-100 text-blue-600 rounded-full hover:bg-blue-200"><Play size={16}/></button>
-              <button onClick={() => {
-                const payload = buildCleanDeckExport(dk.title, dk.cards);
-                copyTextToClipboard(JSON.stringify(payload, null, 2), '已複製牌組', onShowAlert);
-              }} className="p-2 bg-gray-100 text-gray-600 rounded-full hover:bg-gray-200"><Download size={16}/></button>
-              <button onClick={() => removeDeckAt(i)} className="p-2 bg-red-100 text-red-600 rounded-full hover:bg-red-200"><Trash2 size={16}/></button>
-            </div>
-          </div>
-        ))}
-      </div>
+      <DeckLibrarySection
+        decks={decks}
+        setDecks={(next) => {
+          saveDecks(next as Deck[]);
+          setDecks(next as Deck[]);
+        }}
+        onStartQuiz={(dk) => onStartQuiz(dk as Deck)}
+        onExportDeck={(dk) => {
+          const payload = buildCleanDeckExport(dk.title, dk.cards);
+          copyTextToClipboard(JSON.stringify(payload, null, 2), '已複製牌組', onShowAlert);
+        }}
+        onShowAlert={onShowAlert}
+        onShowPrompt={onShowPrompt}
+        onEditModeChange={onEditModeChange}
+        isPreview={isPreview}
+      />
 
       <h3 className="font-bold text-gray-700 mb-3 border-b pb-2">測驗歷史</h3>
       <div className="flex flex-col gap-3">
@@ -1883,12 +1964,27 @@ function HistoryView({
             <div className="flex gap-2 mt-1 items-center">
               <div className="flex gap-2 items-center">
                <button onClick={() => {
-                 onStartQuiz({ title: record.sourceDeckTitle, cards: record.originalCards });
+                 const resolvedRoot = resolveRootDeck(record, decks);
+                 onStartQuiz({
+                   title: record.sourceDeckTitle,
+                   cards: record.originalCards,
+                   rootTitle: resolvedRoot.rootTitle,
+                   rootCards: resolvedRoot.rootCards
+                 });
                }} className="text-xs font-semibold px-2 py-1 bg-blue-50 text-blue-600 rounded">重考</button>
                <button onClick={() => {
                  const mistakes = record.originalCards.filter((_, i) => !record.results[i]);
-                 if(mistakes.length > 0) onStartQuiz({ title: record.sourceDeckTitle + ' 錯題', cards: mistakes });
-                 else onShowAlert('本次測驗全對，無錯題可考！');
+                 if (mistakes.length > 0) {
+                   const resolvedRoot = resolveRootDeck(record, decks);
+                   onStartQuiz({
+                     title: makeMistakeTitle(record.sourceDeckTitle),
+                     cards: mistakes,
+                     rootTitle: resolvedRoot.rootTitle,
+                     rootCards: resolvedRoot.rootCards
+                   });
+                 } else {
+                   onShowAlert('本次測驗全對，無錯題可考！');
+                 }
                }} className="text-xs font-semibold px-2 py-1 bg-red-50 text-red-600 rounded">考錯題</button>
               </div>
               <div className="ml-auto flex gap-2 items-center">
