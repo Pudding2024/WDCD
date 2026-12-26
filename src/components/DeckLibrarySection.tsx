@@ -292,6 +292,7 @@ export function DeckLibrarySection({
   onShowAlert,
   onShowPrompt,
   onEditModeChange,
+  onOverlayOpenChange,
   isPreview = false
 }: {
   decks: LibraryDeck[];
@@ -301,6 +302,7 @@ export function DeckLibrarySection({
   onShowAlert: (msg: string) => void;
   onShowPrompt: (title: string, onSubmit: (val: string) => void, options?: PromptOptions) => void;
   onEditModeChange?: (isEditing: boolean) => void;
+  onOverlayOpenChange?: (isOpen: boolean) => void;
   isPreview?: boolean;
 }) {
   const [folders, setFolders] = useState<DeckFolder[]>(() => getFolders());
@@ -351,7 +353,7 @@ export function DeckLibrarySection({
   prefsRef.current = prefs;
   const openFolderDecksRef = useRef<LibraryDeck[]>([]);
 
-  // Notify parent when Edit Mode toggles so edge swipe-back stays disabled during editing
+  // Notify parent when Edit Mode toggles so global swipe-back stays disabled during editing
   useEffect(() => {
     if (isPreview) return;
     onEditModeChange?.(isEditMode);
@@ -359,6 +361,16 @@ export function DeckLibrarySection({
       onEditModeChange?.(false);
     };
   }, [isEditMode, onEditModeChange, isPreview]);
+
+  // Notify parent when any library modal/dropdown is open so global swipe-back pauses
+  const isAnyOverlayOpen = isSortOpen || Boolean(openFolderId) || Boolean(deleteFolderTarget);
+  useEffect(() => {
+    if (isPreview) return;
+    onOverlayOpenChange?.(isAnyOverlayOpen);
+    return () => {
+      onOverlayOpenChange?.(false);
+    };
+  }, [isAnyOverlayOpen, onOverlayOpenChange, isPreview]);
 
   // Close sort dropdown on outside click
   useEffect(() => {

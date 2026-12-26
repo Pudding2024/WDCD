@@ -225,11 +225,35 @@ const resolveRootDeck = (record: TestRecord, importedDecks: Deck[]): { rootTitle
   };
 };
 
-const SWIPE_EDGE_PX = 28;
-const AXIS_LOCK_PX = 8;
+const AXIS_LOCK_PX = 10;
+const SWIPE_DIRECTION_RATIO = 1.25;
 const SWIPE_DISTANCE_RATIO = 0.35;
 const SWIPE_VELOCITY_PX_PER_MS = 0.45;
 const VIEW_EASE = [0.32, 0.72, 0, 1] as const;
+
+const INTERACTIVE_SWIPE_BLOCK_SELECTOR =
+  'input, textarea, select, button, a, label, summary, [role="button"], [contenteditable="true"], [data-drag-handle], [data-no-swipe="true"], .recharts-wrapper';
+
+const shouldIgnoreSwipeStart = (target: EventTarget | null, boundary: HTMLElement): boolean => {
+  if (typeof window !== 'undefined') {
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return true;
+  }
+  let el = target instanceof Element ? target : null;
+  while (el && el !== boundary) {
+    if (el.matches(INTERACTIVE_SWIPE_BLOCK_SELECTOR)) return true;
+    if (el instanceof HTMLElement && el.isContentEditable) return true;
+    const style = window.getComputedStyle(el);
+    if (
+      (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+      el.scrollWidth > el.clientWidth + 1
+    ) {
+      return true;
+    }
+    el = el.parentElement;
+  }
+  return false;
+};
 
 interface NavState {
   currentView: View;
@@ -313,6 +337,8 @@ export default function App() {
   const viewportWidthRef = useRef(448);
   const isAnimatingSwipeRef = useRef(false);
   const isLibraryEditingRef = useRef(false);
+  const isLibraryOverlayOpenRef = useRef(false);
+  const isGlobalModalOpenRef = useRef(false);
   const swipeGestureRef = useRef<{
     active: boolean;
     locked: 'h' | 'v' | null;
@@ -382,6 +408,8 @@ export default function App() {
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [promptConfig, setPromptConfig] = useState<{isOpen: boolean, title: string, onSubmit: (val: string) => void, submitText?: string, inputType?: 'text' | 'textarea', isDanger?: boolean, requireInput?: boolean, defaultValue?: string} | null>(null);
+
+  isGlobalModalOpenRef.current = Boolean(isPendingModalOpen || quizLeaveAction || promptConfig?.isOpen);
 
   const showAlert = (msg: string) => {
     setToastMessage(msg);
@@ -665,7 +693,7 @@ export default function App() {
     }, { submitText: '確認刪除匯入的排組', inputType: 'text', isDanger: true });
   };
 
-  // Native edge swipe-back gesture (non-passive touchmove + axis lock + velocity threshold)
+  // Global swipe-back gesture (interactive-first priority + overlay/quiz guards + anti-mis-touch axis lock)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -675,15 +703,17 @@ export default function App() {
         navRef.current.history.length === 0 ||
         navRef.current.currentView === 'quiz' ||
         isLibraryEditingRef.current ||
+        isLibraryOverlayOpenRef.current ||
+        isGlobalModalOpenRef.current ||
         isAnimatingSwipeRef.current
       ) {
         return;
       }
       if (e.touches.length !== 1) return;
+      if (shouldIgnoreSwipeStart(e.target, el)) return;
+
       const touch = e.touches[0];
       const rect = el.getBoundingClientRect();
-      const localX = touch.clientX - rect.left;
-      if (localX < 0 || localX > SWIPE_EDGE_PX) return;
 
       viewportWidthRef.current = rect.width || 1;
       swipeGestureRef.current = {
@@ -700,15 +730,28 @@ export default function App() {
 
     const handleTouchMove = (e: TouchEvent) => {
       const gesture = swipeGestureRef.current;
-      if (!gesture.active || e.touches.length !== 1) return;
+      if (!gesture.active) return;
+
+      if (e.touches.length !== 1) {
+        if (gesture.locked === null) {
+          gesture.active = false;
+          gesture.locked = 'v';
+        }
+        return;
+      }
 
       const touch = e.touches[0];
       const deltaX = touch.clientX - gesture.startX;
       const deltaY = touch.clientY - gesture.startY;
 
       if (gesture.locked === null) {
+        if (!e.cancelable) {
+          gesture.active = false;
+          gesture.locked = 'v';
+          return;
+        }
         if (Math.hypot(deltaX, deltaY) < AXIS_LOCK_PX) return;
-        if (Math.abs(deltaX) > Math.abs(deltaY) && deltaX > 0) {
+        if (deltaX > 0 && deltaX > Math.abs(deltaY) * SWIPE_DIRECTION_RATIO) {
           gesture.locked = 'h';
           setIsSwipeActive(true);
         } else {
@@ -718,7 +761,9 @@ export default function App() {
         }
       }
 
-      e.preventDefault();
+      if (e.cancelable) {
+        e.preventDefault();
+      }
       const now = performance.now();
       const dt = now - gesture.lastTime;
       if (dt > 0) {
@@ -856,6 +901,9 @@ export default function App() {
           isPreview={isPreview}
           onEditModeChange={(editing: boolean) => {
             isLibraryEditingRef.current = editing;
+          }}
+          onOverlayOpenChange={(isOpen: boolean) => {
+            isLibraryOverlayOpenRef.current = isOpen;
           }}
           onViewRecord={(record: any) => {
             setActiveTestRecord(record);
@@ -1860,7 +1908,8 @@ function HistoryView({
   onShowPrompt,
   onViewRecord,
   isPreview = false,
-  onEditModeChange
+  onEditModeChange,
+  onOverlayOpenChange
 }: any) {
   const [history, setHistory] = useState<TestRecord[]>([]);
   const [decks, setDecks] = useState<Deck[]>([]);
@@ -1907,6 +1956,7 @@ function HistoryView({
         onShowAlert={onShowAlert}
         onShowPrompt={onShowPrompt}
         onEditModeChange={onEditModeChange}
+        onOverlayOpenChange={onOverlayOpenChange}
         isPreview={isPreview}
       />
 
